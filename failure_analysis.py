@@ -152,22 +152,43 @@ def load_picker(folder, source):
             "truth": truth, "preds": preds, "absent": absent, "batch": batch}
 
 
-def dm_confidence(dm_folder, dm, source, order, expected_sha):
-    """entity_id -> (top-1 probability, top-1 minus second probability) from the DM run's predictions_<DM>.jsonl."""
-    path = Path(dm_folder) / f"predictions_{dm}.jsonl"
+def request_ids(dm_folder, source, order, expected_sha):
+    """entity_id -> request_id of the DM run's requests for this source and order, from its requests.jsonl (checked
+    against the picker build). Only the ids are kept. The join picker_build.py uses: prediction rows of older DM runs
+    hold no source or order of their own."""
+    path = Path(dm_folder) / "requests.jsonl"
     if not path.is_file():
         stop(f"{path} not found (the DM run this picker folder was built from)")
     if sha256(path) != expected_sha:
         stop(f"{path} has changed since the picker build (sha256 differs)")
     out = {}
     for line in open(path, encoding="utf8"):
+        if line.strip():
+            r = json.loads(line)
+            if r["source"] == source and r["order"] == order:
+                out[r["entity_id"]] = r["request_id"]
+    return out
+
+
+def dm_confidence(dm_folder, dm, req_of, expected_sha):
+    """entity_id -> (probabilities, top-1 probability, top-1 minus second) from the DM run's predictions_<DM>.jsonl,
+    joined on request_id. A request run twice (a retry) keeps its last ok row, as picker_build.py does."""
+    path = Path(dm_folder) / f"predictions_{dm}.jsonl"
+    if not path.is_file():
+        stop(f"{path} not found (the DM run this picker folder was built from)")
+    if sha256(path) != expected_sha:
+        stop(f"{path} has changed since the picker build (sha256 differs)")
+    wanted = {rid: e for e, rid in req_of.items()}
+    out = {}
+    for line in open(path, encoding="utf8"):
         if not line.strip():
             continue
         p = json.loads(line)
-        if p.get("source") != source or p.get("order") != order or p.get("status") != "ok":
+        e = wanted.get(p.get("request_id"))
+        if e is None or p.get("status") != "ok":
             continue
         vals = sorted(p["probabilities"].values(), reverse=True)
-        out[p["entity_id"]] = (p["probabilities"], vals[0], vals[0] - (vals[1] if len(vals) > 1 else 0.0))
+        out[e] = (p["probabilities"], vals[0], vals[0] - (vals[1] if len(vals) > 1 else 0.0))
     return out
 
 
@@ -357,8 +378,9 @@ def main():
 
     # the DMs' confidence, from the DM run the picker folder was built from
     conf = {}
+    req_of = request_ids(s["dm_run"], args.source, s["order"], s["requests_sha256"])
     for d in dms:
-        c = dm_confidence(s["dm_run"], d, args.source, s["order"], s["predictions_sha256"][d])
+        c = dm_confidence(s["dm_run"], d, req_of, s["predictions_sha256"][d])
         missing = [e for e in ents if e not in c]
         if missing:
             stop(f"{len(missing)} entities have no {d} result in {s['dm_run']} (first: {missing[:3]})")
