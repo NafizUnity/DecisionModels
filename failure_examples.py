@@ -7,15 +7,16 @@
 Reads the same two picker folders as failure_analysis.py (reads only). Writes one new file, examples.md, in a new
 folder (--out-dir, default <dm-dir>/failure_examples_<UTC time>), and prints only where it saved it.
 
-For each group below it picks --per-group entities at random (--seed) and shows: the right code, the retriever's and
-the DM's top K (codes and their descriptions, side by side), which codes share the right code's category, the LLM's
-pick on each list, and the DM's confidence. The groups (K = --k, DM = --dm):
-  1  the right code is in both lists; the LLM is right on the retriever's list and wrong on the DM's
-  2  the right code is only in the DM's list, and the LLM picks it
-  3  the right code is only in the DM's list, and the LLM misses it
-  4  the LLM picks an "unspecified" code of the right category where the right code is not "unspecified"
-  5  the DM's first code is wrong and the LLM (on the DM's list) fixes it
-  6  the DM's first code is right and the LLM (on the DM's list) changes it to a wrong one
+For each group below it picks --per-group entities at random (--seed), spread over the LLM's outcomes (right or wrong
+on each list), and shows: the right code, the retriever's and the DM's top K (codes and their descriptions, side by
+side), which codes share the right code's category, the DM's first code and confidence, and the LLM's pick on each
+list. The groups (K = --k, DM = --dm):
+  A1 the right code is in both lists          A2 only in the DM's list          A3 only in the retriever's list
+  A4 in neither list                          A5 the two lists share less than a quarter of their codes
+  B1 the right code is in both lists; the LLM is right on the retriever's list and wrong on the DM's
+  B2 the LLM picks an "unspecified" code of the right category where the right code is not "unspecified"
+  B3 the DM's first code is wrong and the LLM (on the DM's list) fixes it
+  B4 the DM's first code is right and the LLM (on the DM's list) changes it to a wrong one
 
 The file holds ids, codes and code descriptions (the code dictionary). With --with-entity-text it also holds each
 entity's text from the predictions file: patient text, so the file must then stay on this server. Never note text.
@@ -44,7 +45,7 @@ def main():
     ap.add_argument("--dm-dir", required=True, help="picker folder built on DM candidates")
     ap.add_argument("--source", default="rrf_csv+fsn+syn")
     ap.add_argument("--dm", default="DREX", help="the DM whose list is compared (default DREX)")
-    ap.add_argument("--k", type=int, default=10, help="the list length the LLM saw (default 10)")
+    ap.add_argument("--k", type=int, default=20, help="the list length the LLM saw (default 20)")
     ap.add_argument("--per-group", type=int, default=4, help="examples per group (default 4)")
     ap.add_argument("--seed", type=int, default=0, help="seed for choosing the examples (default 0)")
     ap.add_argument("--with-entity-text", action="store_true",
@@ -104,32 +105,62 @@ def main():
     def in_d(v):
         return v["gt"] in v["ld"]
 
+    def shared(v):
+        return len(set(v["lr"]) & set(v["ld"])) / k
+
+    R_, D_ = "the retriever's", f"{show(dm)}'s"
     groups = [
-        ("1. The DM's list made the LLM miss",
-         f"The right code is in both top-{k} lists. The LLM picks it from the retriever's list but picks another code "
-         f"from {show(dm)}'s list. Look at what {show(dm)} added: often codes of the same category (marked *same cat.*).",
+        # part A: where the right code is
+        ("A1. The right code is in both lists",
+         f"The right code is in both top-{k} lists. The examples are spread over the four outcomes (LLM right on "
+         "both lists, only on one, on neither).",
+         lambda v: in_r(v) and in_d(v)),
+        (f"A2. The right code is only in {D_} list",
+         f"{show(dm)} brought the right code into its top {k}; the retriever's top {k} does not have it.",
+         lambda v: in_d(v) and not in_r(v)),
+        (f"A3. The right code is only in {R_} list",
+         f"The retriever's top {k} has the right code; {show(dm)} pushed it out of its top {k}.",
+         lambda v: in_r(v) and not in_d(v)),
+        ("A4. The right code is in neither list",
+         f"Neither top {k} has the right code, so the LLM cannot be right. Is the right code close to what the lists hold?",
+         lambda v: not in_r(v) and not in_d(v)),
+        ("A5. The two lists have few codes in common",
+         f"The lists share less than a quarter of their {k} codes: {show(dm)} brought in mostly other codes.",
+         lambda v: shared(v) < 0.25),
+        # part B: what the LLM did
+        ("B1. The DM's list made the LLM miss",
+         f"The right code is in both lists. The LLM picks it from the retriever's list but picks another code from "
+         f"{D_} list. Look at what {show(dm)} added: often codes of the same category (marked *same cat.*).",
          lambda v: in_r(v) and in_d(v) and v["pick_r"] == v["gt"] and v["pick_d"] != v["gt"]),
-        ("2. The DM found the right code, and the LLM used it",
-         f"The right code is in {show(dm)}'s top {k} but not in the retriever's. The LLM picks it. This is the gain "
-         "from the DM's extra recall.",
-         lambda v: in_d(v) and not in_r(v) and v["pick_d"] == v["gt"]),
-        ("3. The DM found the right code, but the LLM still missed it",
-         f"The right code is in {show(dm)}'s top {k} but not in the retriever's, and the LLM picks another code. "
-         "Most of the DM's extra recall ends here: these entities are hard.",
-         lambda v: in_d(v) and not in_r(v) and v["pick_d"] != v["gt"]),
-        ("4. The LLM picked an \"unspecified\" code",
-         f"On {show(dm)}'s list, the LLM picks a code of the right category whose description says \"unspecified\", "
+        ("B2. The LLM picked an \"unspecified\" code",
+         f"On {D_} list, the LLM picks a code of the right category whose description says \"unspecified\", "
          "while the right code is more specific. The picker prompt tells the LLM to prefer the unspecified code.",
          lambda v: v["pick_d"] and v["pick_d"] != v["gt"] and v["pick_d"][:3] == v["gt"][:3]
          and unspec.get(v["pick_d"], False) and not unspec.get(v["gt"], False)),
-        ("5. The LLM fixed the DM's answer",
-         f"{show(dm)}'s first code is wrong; the LLM, on {show(dm)}'s list, picks the right code. Note the DM's "
+        ("B3. The LLM fixed the DM's answer",
+         f"{D_.capitalize()} first code is wrong; the LLM, on {D_} list, picks the right code. Note the DM's "
          "confidence: fixes happen mostly when it is low.",
          lambda v: v["dm_top1"] != v["gt"] and v["pick_d"] == v["gt"]),
-        ("6. The LLM broke the DM's answer",
-         f"{show(dm)}'s first code is right; the LLM, on {show(dm)}'s list, changes it to a wrong code.",
+        ("B4. The LLM broke the DM's answer",
+         f"{D_.capitalize()} first code is right; the LLM, on {D_} list, changes it to a wrong code.",
          lambda v: v["dm_top1"] == v["gt"] and v["pick_d"] != v["gt"]),
     ]
+
+    def outcome(v):
+        return (f"LLM {'right' if v['pick_r'] == v['gt'] else 'wrong'} on the retriever list, "
+                f"{'right' if v['pick_d'] == v['gt'] else 'wrong'} on the {show(dm)} list")
+
+    def choose(m):
+        """Up to --per-group entities, spread over the outcomes: one from each outcome in turn (random within)."""
+        by = {}
+        for e in rng.sample(m, len(m)):
+            by.setdefault(outcome(rows[e]), []).append(e)
+        keys, picked = sorted(by), []
+        while len(picked) < min(args.per_group, len(m)):
+            for key in keys:
+                if by[key] and len(picked) < args.per_group:
+                    picked.append(by[key].pop())
+        return picked
 
     def fmt(c):
         return pretty.get(c, c) if c else "(no answer)"
@@ -166,13 +197,17 @@ def main():
         md.append(f"| {title} | {len(m)} |")
     for (title, explain, _), m in zip(groups, members):
         md.append(f"\n## {title}\n\n{explain} Entities in this group: {len(m)}.\n")
-        for i, e in enumerate(rng.sample(m, min(args.per_group, len(m))), 1):
+        for i, e in enumerate(choose(m), 1):
             v = rows[e]
-            md.append(f"### {title.split('.')[0]}.{i}: entity `{e}` (note `{v['note_id']}`)\n")
+            md.append(f"### {title.split('.')[0]}.{i}: entity `{e}` (note `{v['note_id']}`): {outcome(v)}\n")
             if args.with_entity_text:
-                md.append(f"- Entity text: {cell_text(v['text'])}")
-            md.append(f"- Right code: `{fmt(v['gt'])}` {cell_text(desc.get(v['gt'], ''))}"
+                md.append(f"- Entity (as the LLM saw it): {cell_text(v['text'])}")
+            md.append(f"- Right code (GT): `{fmt(v['gt'])}` {cell_text(desc.get(v['gt'], ''))}"
                       + (" *(unspecified)*" if unspec.get(v["gt"]) else ""))
+            pos_r = v["lr"].index(v["gt"]) + 1 if in_r(v) else f"not in the top {k}"
+            pos_d = v["ld"].index(v["gt"]) + 1 if in_d(v) else f"not in the top {k}"
+            md.append(f"- Position of the right code: retriever {pos_r}, {show(dm)} {pos_d}. "
+                      f"The lists share {len(set(v['lr']) & set(v['ld']))} of their codes.")
             md.append(f"- {show(dm)}'s first code: `{fmt(v['dm_top1'])}` "
                       f"({'right' if v['dm_top1'] == v['gt'] else 'wrong'}), its probability {v['p1']:.2f} "
                       f"(second best {v['p1'] - v['margin']:.2f})")

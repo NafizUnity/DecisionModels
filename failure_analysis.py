@@ -28,6 +28,9 @@ The analyses (K = --ks, default 10,20 for 2-4; every K for 5):
   5  when the LLM helps: fixed / broke by the DM's confidence (its top-1 probability), and a gate that keeps the DM's
      code when the DM is confident and takes the LLM's otherwise, with the threshold chosen on other notes
      (cross-validation by note_id, so no note is in both the choosing and the testing part)
+  6  how similar the lists are: shared codes in the top 1/3/5/10/20, same first code, shared categories, Kendall's
+     tau of the shared codes' order; Cohen's kappa of right/wrong (right code in the top K, first code right, LLM
+     pick right); the LLM's accuracy on both lists by the share of codes they have in common
 Standard library only.
 """
 import argparse
@@ -190,6 +193,28 @@ def dm_confidence(dm_folder, dm, req_of, expected_sha):
         vals = sorted(p["probabilities"].values(), reverse=True)
         out[e] = (p["probabilities"], vals[0], vals[0] - (vals[1] if len(vals) > 1 else 0.0))
     return out
+
+
+def kappa(xa, xb):
+    """Cohen's kappa of two yes/no ratings of the same items; None when chance agreement is 1."""
+    n = len(xa)
+    if not n:
+        return None
+    po = sum(x == y for x, y in zip(xa, xb)) / n
+    pa, pb = sum(xa) / n, sum(xb) / n
+    pe = pa * pb + (1 - pa) * (1 - pb)
+    return None if pe == 1 else (po - pe) / (1 - pe)
+
+
+def kendall(la, lb):
+    """Kendall's tau (tau-a) of the order of the codes both lists hold; None with fewer than 2 shared codes."""
+    pos_b = {c: i for i, c in enumerate(lb)}
+    shared = [pos_b[c] for c in la if c in pos_b]   # positions in B, in A's order
+    m = len(shared)
+    if m < 2:
+        return None
+    s = sum((shared[j] > shared[i]) - (shared[j] < shared[i]) for i in range(m) for j in range(i + 1, m))
+    return s / (m * (m - 1) / 2)
 
 
 def words(text):
@@ -741,6 +766,87 @@ def main():
                                  share(sum(dm_right[d][e] or llm_right[e] for e in ents), n)])
     md.append(table(["DM", "LLM pick", "K", "Confidence", "DM alone", "LLM alone", "Gate (cross-validated)",
                      "Gate vs DM", "p", "Overridden", "Thresholds chosen", "Best in-sample", "Either right"], rows))
+
+    # ---- 6 how similar are the lists ----
+    md.append("\n## 6. How similar are the two lists?\n")
+    md.append("### 6a. Shared codes\n")
+    md.append("Per entity, then averaged. *Top d shared* = the share of the codes in the first d of list A that are "
+              "also in the first d of list B (1 = the same codes, 0 = none in common). *Same first code* = both lists "
+              "start with the same code. *Shared categories* = the share of 3-character categories the two lists "
+              "have in common (of all the categories in either). *Order of shared codes* = Kendall's tau over the codes "
+              "both lists hold: +1 = the same order, 0 = unrelated, -1 = reversed (entities with 2 or more shared codes).\n")
+    rows = []
+    for a, b in combinations(lists, 2):
+        for k in sorted(set(ks_of[a]) & set(ks_of[b]) & set(main_ks)):
+            ca, cb = cell[(a, k)], cell[(b, k)]
+            depths = [d_ for d_ in (1, 3, 5, 10, 20) if d_ <= k]
+            row = [f"{show(a)} vs {show(b)}", k]
+            for d_ in depths:
+                row.append(f3(statistics.mean(len(set(ca[e]["shown"][:d_]) & set(cb[e]["shown"][:d_])) / d_ for e in ents)))
+            row += ["-"] * (5 - len(depths))
+            row.append(share(sum(bool(ca[e]["shown"]) and ca[e]["shown"][:1] == cb[e]["shown"][:1] for e in ents), n))
+            row.append(f3(statistics.mean(jaccard({c[:3] for c in ca[e]["shown"]}, {c[:3] for c in cb[e]["shown"]})
+                                          for e in ents)))
+            taus = [t for t in (kendall(ca[e]["shown"], cb[e]["shown"]) for e in ents) if t is not None]
+            row += [f"{statistics.mean(taus):+.3f} ({len(taus)})" if taus else "N/A"]
+            rows.append(row)
+    md.append(table(["Lists A vs B", "K", "Top 1 shared", "Top 3 shared", "Top 5 shared", "Top 10 shared",
+                     "Top 20 shared", "Same first code", "Shared categories", "Order of shared codes (n)"], rows)
+              if rows else "No pair of lists shares one of these K.")
+
+    md.append("\n### 6b. Agreement on right and wrong (Cohen's kappa)\n")
+    md.append("For each entity, each side is right or not. *Agree* = both right or both wrong. *Kappa* = agreement "
+              "beyond what chance would give: 1 = full agreement, 0 = no more than chance. When one answer is very "
+              "common (for example the right code is in the top 20 for 95% of entities), kappa stays low even when "
+              "the two sides agree on almost every entity; read it next to *agree*.\n")
+    rows = []
+
+    def agree_row(what, a_name, b_name, xa, xb):
+        both = sum(x and y for x, y in zip(xa, xb))
+        only_a = sum(x and not y for x, y in zip(xa, xb))
+        only_b = sum(y and not x for x, y in zip(xa, xb))
+        kp = kappa(xa, xb)
+        return [what, f"{a_name} vs {b_name}", both, only_a, only_b, len(xa) - both - only_a - only_b,
+                share(both + len(xa) - both - only_a - only_b, len(xa)), f3(kp)]
+
+    for a, b in combinations(lists, 2):
+        for k in sorted(set(ks_of[a]) & set(ks_of[b]) & set(main_ks)):
+            ca, cb = cell[(a, k)], cell[(b, k)]
+            rows.append(agree_row(f"right code in the top {k}", show(a), show(b),
+                                  [ca[e]["gt_pos"] is not None for e in ents], [cb[e]["gt_pos"] is not None for e in ents]))
+            rows.append(agree_row(f"LLM pick right (K={k})", show(a), show(b),
+                                  [ca[e]["right"] for e in ents], [cb[e]["right"] for e in ents]))
+    first_right = {RETRIEVER: retr_right, **dm_right}
+    for a, b in combinations(lists, 2):
+        rows.append(agree_row("first code right (no LLM)", show(a), show(b),
+                              [first_right[a][e] for e in ents], [first_right[b][e] for e in ents]))
+    for d in dms:
+        for k in ks_of[d]:
+            if k in main_ks:
+                rows.append(agree_row(f"right: DM's first code vs LLM on its list (K={k})", show(d), "LLM",
+                                      [dm_right[d][e] for e in ents], [cell[(d, k)][e]["right"] for e in ents]))
+    md.append(table(["What", "A vs B", "Both", "Only A", "Only B", "Neither", "Agree", "Kappa"], rows))
+
+    md.append("\n### 6c. Does the LLM gap grow when the lists differ more?\n")
+    md.append("Entities whose right code both lists show, grouped by the share of codes the two lists have in common. "
+              "If the LLM's loss on the DM's list comes from the codes the DM adds, the gap should grow as the shared "
+              "share falls.\n")
+    rows = []
+    for a, b in combinations(lists, 2):
+        for k in sorted(set(ks_of[a]) & set(ks_of[b]) & set(main_ks)):
+            ca, cb = cell[(a, k)], cell[(b, k)]
+            sel_all = [e for e in ents if ca[e]["gt_pos"] and cb[e]["gt_pos"]]
+            for lo_, hi_, name in ((0, 0.5, "less than half"), (0.5, 0.75, "half to 3/4"), (0.75, 1.0, "3/4 or more, not all"),
+                                   (1.0, 1.01, "all")):
+                sel = [e for e in sel_all if lo_ <= len(set(ca[e]["shown"]) & set(cb[e]["shown"])) / k < hi_]
+                if not sel:
+                    continue
+                only_a = sum(ca[e]["right"] and not cb[e]["right"] for e in sel)
+                only_b = sum(cb[e]["right"] and not ca[e]["right"] for e in sel)
+                rows.append([f"{show(a)} vs {show(b)}", k, name, len(sel), share(sum(ca[e]["right"] for e in sel), len(sel)),
+                             share(sum(cb[e]["right"] for e in sel), len(sel)), only_a, only_b, pval(mcnemar(only_a, only_b))])
+    md.append(table(["Lists A vs B", "K", "Codes in common", "n", "Acc A", "Acc B", "Only A right", "Only B right", "p"],
+                    rows) if rows else "No pair to compare.")
 
     # ---- write ----
     out.mkdir(parents=True, exist_ok=True)

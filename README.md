@@ -429,17 +429,18 @@ same entities, entity by entity: the pairs of lists on the same entities (and on
 show, with McNemar tests), lists with the same codes in another order, accuracy by the retriever's rank and by the
 position in the list, how close the other codes of a list are to the reference code (siblings, parent/child, same
 chapter, description overlap), how wrong picks relate to the reference code (less or more specific, "unspecified"),
-and fixed/broke by the DM's confidence with a cross-validated confidence gate (folds by note). It writes `report.md`
+fixed/broke by the DM's confidence with a cross-validated confidence gate (folds by note), and how similar the lists
+are (shared codes in the top 1-20, Kendall's tau of their order, Cohen's kappa of right/wrong). It writes `report.md`
 and `entity_table.csv` (ids and codes only) into a new folder, default `<dm picker folder>/failure_analysis_<UTC time>`,
 and prints only their paths. `--ks` (default `10,20`) sets the K of the list analyses; the gate uses every K.
 
     python3 failure_analysis.py --retriever-dir $PICKER_RESULTS_DIR/LLM15k_on_retriever_fusion \
          --dm-dir $PICKER_RESULTS_DIR/LLM15k_on_DM_nonote --source rrf_csv+fsn+syn
 
-`failure_examples.py` (same two folders) writes `examples.md`: a few random entities per group (DM list made the LLM
-miss, DM's extra recall used or missed, "unspecified" picks, LLM fixed or broke the DM's answer), with both top-K lists
-side by side, their code descriptions and the picks. `--k` (default 10), `--dm` (default `DREX`), `--per-group`
-(default 4). `--with-entity-text` adds the entity text, which is patient text: keep that file on the server.
+`failure_examples.py` (same two folders) writes `examples.md`: a few random entities per group (right code in both
+lists, only in one, in neither; lists with few codes in common; DM list made the LLM miss, "unspecified" picks, LLM
+fixed or broke the DM's answer), spread over the LLM's outcomes, with both top-K lists side by side, their code
+descriptions and the picks. `--k` (default 20), `--dm` (default `DREX`), `--per-group` (default 4). `--with-entity-text` adds the entity text, which is patient text: keep that file on the server.
 
     python3 failure_examples.py --retriever-dir $PICKER_RESULTS_DIR/LLM15k_on_retriever_fusion \
          --dm-dir $PICKER_RESULTS_DIR/LLM15k_on_DM_nonote --source rrf_csv+fsn+syn
