@@ -276,6 +276,14 @@ this existed, make it from the existing csv (no rerun):
 - `In list`: share of lists holding the reference code (the ceiling for every hit@k).
 - `Acc | in list`, Brier, ECE: only requests whose list holds the reference code.
 
+**hit@k by level.** `level_report.py` gives hit@k at the full code, at 3-char (a code with the reference code's first 3
+characters is in the top k: reference J44.1, J44.9 in the top k is a hit) and at the ICD-10 chapter, for each source,
+order and model, with the retriever's own order as the baseline. Standard library only; it writes `level_results.csv`
+and `level_tables.md` to the run folder (`_smoke` with `--smoke`) and stops if its code level differs from
+`ranking_results.csv`. `--sources`, `--orders`, `--ks` (default `1,3,5,10,20`) as in the report.
+
+    python3 level_report.py --run-dir $RUN --sources rrf_csv+fsn+syn --orders original
+
 **Per-request results.** Every run (smoke or full) ends by writing three files to `$RUN/option_probs/`, all named
 `<MODEL>[_smoke]_<run folder>_<UTC time>`:
 
