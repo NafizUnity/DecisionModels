@@ -424,6 +424,18 @@ mention` gives the mention alone (read from the DM's input file, sha256-checked;
 The report also gives `llm_cat3` (the pick has the reference code's first 3 characters) and `llm_chapter` (the same
 ICD-10 chapter, by the WHO chapter blocks).
 
+**Failure analysis (CPU).** `failure_analysis.py` compares a retriever picker folder with a DM picker folder of the
+same entities, entity by entity: the pairs of lists on the same entities (and on those whose reference code both lists
+show, with McNemar tests), lists with the same codes in another order, accuracy by the retriever's rank and by the
+position in the list, how close the other codes of a list are to the reference code (siblings, parent/child, same
+chapter, description overlap), how wrong picks relate to the reference code (less or more specific, "unspecified"),
+and fixed/broke by the DM's confidence with a cross-validated confidence gate (folds by note). It writes `report.md`
+and `entity_table.csv` (ids and codes only) into a new folder, default `<dm picker folder>/failure_analysis_<UTC time>`,
+and prints only their paths. `--ks` (default `10,20`) sets the K of the list analyses; the gate uses every K.
+
+    python3 failure_analysis.py --retriever-dir $PICKER_RESULTS_DIR/LLM15k_on_retriever_fusion \
+         --dm-dir $PICKER_RESULTS_DIR/LLM15k_on_DM_nonote --source rrf_csv+fsn+syn
+
 `--stop-tokens tokenizer_eos` gives the uploaded script's generation (folder suffix `_tokeos`). There, Gemma does not stop at the end of its
 turn, and its last answer is scored. Picker folders hold entity text (and, with `--note`, the notes), so keep them on the server.
 
