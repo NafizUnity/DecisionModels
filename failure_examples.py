@@ -11,18 +11,21 @@ For each group below it picks --per-group entities at random (--seed), spread ov
 on each list), and shows: the right code, the retriever's and the DM's top K (codes and their descriptions, side by
 side), which codes share the right code's category, the DM's first code and confidence, and the LLM's pick on each
 list. The groups (K = --k, DM = --dm):
-  A1 the right code is in both lists          A2 only in the DM's list          A3 only in the retriever's list
-  A4 in neither list                          A5 the two lists share less than a quarter of their codes
-  B1 the right code is in both lists; the LLM is right on the retriever's list and wrong on the DM's
-  B2 the LLM picks an "unspecified" code of the right category where the right code is not "unspecified"
-  B3 the DM's first code is wrong and the LLM (on the DM's list) fixes it
-  B4 the DM's first code is right and the LLM (on the DM's list) changes it to a wrong one
+  Part A, where the right code is (A1-A4 split all entities; A5 cuts across them):
+  A1 both top-K lists contain the right code   A2 only the DM's top K           A3 only the retriever's top K
+  A4 neither top K                             A5 the two lists share fewer than a quarter of their codes
+  Part B, what the LLM did (groups overlap):
+  B1 LLM right with the retriever's list, wrong with the DM's list (the right code is in both)
+  B2 LLM wrong: chose the "unspecified" code of the right category instead of the specific right code
+  B3 the DM's first code wrong, LLM right with the DM's list (the LLM fixed the DM)
+  B4 the DM's first code right, LLM wrong with the DM's list (the LLM broke the DM)
 
 The file holds ids, codes and code descriptions (the code dictionary). With --with-entity-text it also holds each
 entity's text from the predictions file: patient text, so the file must then stay on this server. Never note text.
 Standard library only.
 """
 import argparse
+import math
 import random
 import sys
 from datetime import datetime, timezone
@@ -109,46 +112,49 @@ def main():
         return len(set(v["lr"]) & set(v["ld"])) / k
 
     R_, D_ = "the retriever's", f"{show(dm)}'s"
+    nm = show(dm).replace("DM - ", "")   # "Drex"
     groups = [
-        # part A: where the right code is
-        ("A1. The right code is in both lists",
-         f"The right code is in both top-{k} lists. The examples are spread over the four outcomes (LLM right on "
-         "both lists, only on one, on neither).",
+        # part A: where the right code is (A1-A4 split all entities; A5 cuts across them)
+        (f"A1. Both top-{k} lists contain the right code",
+         f"The right code is in the retriever's top {k} and in {nm}'s top {k}.",
          lambda v: in_r(v) and in_d(v)),
-        (f"A2. The right code is only in {D_} list",
-         f"{show(dm)} brought the right code into its top {k}; the retriever's top {k} does not have it.",
+        (f"A2. Only {nm}'s top {k} contains the right code",
+         f"{nm}'s top {k} has the right code; the retriever's top {k} does not. These are the only entities where "
+         f"{nm}'s list gives the LLM a chance the retriever's list does not.",
          lambda v: in_d(v) and not in_r(v)),
-        (f"A3. The right code is only in {R_} list",
-         f"The retriever's top {k} has the right code; {show(dm)} pushed it out of its top {k}.",
+        (f"A3. Only the retriever's top {k} contains the right code",
+         f"The retriever's top {k} has the right code; {nm} pushed it out of its top {k}.",
          lambda v: in_r(v) and not in_d(v)),
-        ("A4. The right code is in neither list",
-         f"Neither top {k} has the right code, so the LLM cannot be right. Is the right code close to what the lists hold?",
+        (f"A4. Neither top {k} contains the right code",
+         f"Neither list has the right code, so the LLM cannot be right on either. Is the right code close to what "
+         "the lists hold?",
          lambda v: not in_r(v) and not in_d(v)),
-        ("A5. The two lists have few codes in common",
-         f"The lists share less than a quarter of their {k} codes: {show(dm)} brought in mostly other codes.",
+        (f"A5. The two top-{k} lists share fewer than {math.ceil(k / 4)} codes",
+         f"The lists have little in common: {nm} brought in mostly other codes. These entities also belong to one "
+         "of A1-A4.",
          lambda v: shared(v) < 0.25),
-        # part B: what the LLM did
-        ("B1. The DM's list made the LLM miss",
+        # part B: what the LLM did (groups overlap)
+        (f"B1. LLM right with the retriever's list, wrong with {nm}'s list",
          f"The right code is in both lists. The LLM picks it from the retriever's list but picks another code from "
-         f"{D_} list. Look at what {show(dm)} added: often codes of the same category (marked *same cat.*).",
+         f"{nm}'s list. Look at what {nm} added: often codes of the same category (marked *same cat.*).",
          lambda v: in_r(v) and in_d(v) and v["pick_r"] == v["gt"] and v["pick_d"] != v["gt"]),
-        ("B2. The LLM picked an \"unspecified\" code",
-         f"On {D_} list, the LLM picks a code of the right category whose description says \"unspecified\", "
+        (f"B2. LLM wrong: chose the \"unspecified\" code instead of the specific right code",
+         f"From {nm}'s list, the LLM picks a code of the right category whose description says \"unspecified\", "
          "while the right code is more specific. The picker prompt tells the LLM to prefer the unspecified code.",
          lambda v: v["pick_d"] and v["pick_d"] != v["gt"] and v["pick_d"][:3] == v["gt"][:3]
          and unspec.get(v["pick_d"], False) and not unspec.get(v["gt"], False)),
-        ("B3. The LLM fixed the DM's answer",
-         f"{D_.capitalize()} first code is wrong; the LLM, on {D_} list, picks the right code. Note the DM's "
-         "confidence: fixes happen mostly when it is low.",
+        (f"B3. {nm}'s first code wrong, LLM right (the LLM fixed {nm})",
+         f"{nm}'s first code is wrong; the LLM, given {nm}'s list, picks the right code. Note {nm}'s confidence: "
+         "fixes happen mostly when it is low.",
          lambda v: v["dm_top1"] != v["gt"] and v["pick_d"] == v["gt"]),
-        ("B4. The LLM broke the DM's answer",
-         f"{D_.capitalize()} first code is right; the LLM, on {D_} list, changes it to a wrong code.",
+        (f"B4. {nm}'s first code right, LLM wrong (the LLM broke {nm})",
+         f"{nm}'s first code is right; the LLM, given {nm}'s list, changes it to a wrong code.",
          lambda v: v["dm_top1"] == v["gt"] and v["pick_d"] != v["gt"]),
     ]
 
     def outcome(v):
-        return (f"LLM {'right' if v['pick_r'] == v['gt'] else 'wrong'} on the retriever list, "
-                f"{'right' if v['pick_d'] == v['gt'] else 'wrong'} on the {show(dm)} list")
+        return (f"LLM {'right' if v['pick_r'] == v['gt'] else 'wrong'} on the retriever's list, "
+                f"{'right' if v['pick_d'] == v['gt'] else 'wrong'} on {nm}'s list")
 
     def choose(m):
         """Up to --per-group entities, spread over the outcomes: one from each outcome in turn (random within)."""
@@ -178,7 +184,7 @@ def main():
     def pick_line(name, pick, v, shown):
         where = f"position {shown.index(pick) + 1}" if pick in shown else "not in the list"
         verdict = "right" if pick == v["gt"] else ("wrong, same category" if pick[:3] == v["gt"][:3] else "wrong")
-        return f"- LLM on the {name} list: `{fmt(pick)}` ({where}; {verdict}) {cell_text(desc.get(pick, ''))}"
+        return f"- LLM pick, given {name} list: `{fmt(pick)}` ({where}; {verdict}) {cell_text(desc.get(pick, ''))}"
 
     rng = random.Random(args.seed)
     md = [f"# Failure analysis examples: {args.source}, K={k}, {show(dm)}\n",
@@ -189,14 +195,20 @@ def main():
           "How to read an example: the two lists are the codes the LLM saw, in order. **RIGHT** = the reference code. "
           "*same cat.* = shares the right code's first 3 characters (its category, for example E11 for type 2 "
           "diabetes). **← LLM** = the code the LLM picked from that list.\n"]
-    md.append("| Group | Entities |\n|---|---|")
-    members = []
-    for title, _, test in groups:
-        m = [e for e in ents if test(rows[e])]
-        members.append(m)
-        md.append(f"| {title} | {len(m)} |")
+    members = [[e for e in ents if test(rows[e])] for _, _, test in groups]
+    n_all = len(ents)
+    for part, head in (("A", f"**Part A: where the right code is.** Each of the {n_all} entities (diagnosis mentions) "
+                             "is in exactly one of A1-A4, so they add up to all of them. A5 cuts across A1-A4."),
+                       ("B", f"**Part B: what the LLM did.** These groups overlap with Part A and with each other, so "
+                             f"they do not add up. B2-B4 use the LLM's pick from {nm}'s top {k}.")):
+        md.append(head + "\n")
+        md.append("| Group | Entities | Share of all | Examples shown |\n|---|---|---|---|")
+        for (title, _, _), m in zip(groups, members):
+            if title.startswith(part):
+                md.append(f"| {title} | {len(m)} | {len(m) / n_all:.1%} | {min(args.per_group, len(m))} |")
+        md.append("")
     for (title, explain, _), m in zip(groups, members):
-        md.append(f"\n## {title}\n\n{explain} Entities in this group: {len(m)}.\n")
+        md.append(f"\n## {title}\n\n{explain} Entities in this group: {len(m)} of {n_all}.\n")
         for i, e in enumerate(choose(m), 1):
             v = rows[e]
             md.append(f"### {title.split('.')[0]}.{i}: entity `{e}` (note `{v['note_id']}`): {outcome(v)}\n")
@@ -206,14 +218,14 @@ def main():
                       + (" *(unspecified)*" if unspec.get(v["gt"]) else ""))
             pos_r = v["lr"].index(v["gt"]) + 1 if in_r(v) else f"not in the top {k}"
             pos_d = v["ld"].index(v["gt"]) + 1 if in_d(v) else f"not in the top {k}"
-            md.append(f"- Position of the right code: retriever {pos_r}, {show(dm)} {pos_d}. "
+            md.append(f"- Position of the right code: retriever's list {pos_r}, {nm}'s list {pos_d}. "
                       f"The lists share {len(set(v['lr']) & set(v['ld']))} of their codes.")
-            md.append(f"- {show(dm)}'s first code: `{fmt(v['dm_top1'])}` "
+            md.append(f"- {nm}'s first code (without the LLM): `{fmt(v['dm_top1'])}` "
                       f"({'right' if v['dm_top1'] == v['gt'] else 'wrong'}), its probability {v['p1']:.2f} "
                       f"(second best {v['p1'] - v['margin']:.2f})")
-            md.append(pick_line("retriever", v["pick_r"], v, v["lr"]))
-            md.append(pick_line(f"{show(dm)}", v["pick_d"], v, v["ld"]) + "\n")
-            md.append(f"| # | Retriever list | | | {show(dm)} list | | |\n|---|---|---|---|---|---|---|")
+            md.append(pick_line("the retriever's", v["pick_r"], v, v["lr"]))
+            md.append(pick_line(f"{nm}'s", v["pick_d"], v, v["ld"]) + "\n")
+            md.append(f"| # | Retriever's list | | | {nm}'s list | | |\n|---|---|---|---|---|---|---|")
             for j in range(max(len(v["lr"]), len(v["ld"]))):
                 a = v["lr"][j] if j < len(v["lr"]) else ""
                 b = v["ld"][j] if j < len(v["ld"]) else ""
