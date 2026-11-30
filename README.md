@@ -436,6 +436,14 @@ and prints only their paths. `--ks` (default `10,20`) sets the K of the list ana
     python3 failure_analysis.py --retriever-dir $PICKER_RESULTS_DIR/LLM15k_on_retriever_fusion \
          --dm-dir $PICKER_RESULTS_DIR/LLM15k_on_DM_nonote --source rrf_csv+fsn+syn
 
+`failure_examples.py` (same two folders) writes `examples.md`: a few random entities per group (DM list made the LLM
+miss, DM's extra recall used or missed, "unspecified" picks, LLM fixed or broke the DM's answer), with both top-K lists
+side by side, their code descriptions and the picks. `--k` (default 10), `--dm` (default `DREX`), `--per-group`
+(default 4). `--with-entity-text` adds the entity text, which is patient text: keep that file on the server.
+
+    python3 failure_examples.py --retriever-dir $PICKER_RESULTS_DIR/LLM15k_on_retriever_fusion \
+         --dm-dir $PICKER_RESULTS_DIR/LLM15k_on_DM_nonote --source rrf_csv+fsn+syn
+
 `--stop-tokens tokenizer_eos` gives the uploaded script's generation (folder suffix `_tokeos`). There, Gemma does not stop at the end of its
 turn, and its last answer is scored. Picker folders hold entity text (and, with `--note`, the notes), so keep them on the server.
 
