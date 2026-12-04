@@ -4,6 +4,7 @@
       [--descriptions icd_snomed_index.jsonl]                                 # options carry each code's long description
       [--top K]                                                               # only the retriever's first K codes per list
       [--notes notes.jsonl [--max-note-chars 3000]]                           # context: the note's start, then the entity
+      [--notes notes.jsonl --note-window 500]                                 # context: the note around the entity
   python run_decision_model.py run ELEPHANT --gpu 1 --run-dir results/NAME   # one model at a time, resumable
   python decision_eval.py report --run-dir results/NAME [--smoke]            # tables in results/NAME
 
@@ -21,6 +22,10 @@ Without --top, requests and option orders are exactly those of the whole-list ru
 With --notes, the context is "Clinical note:\n<the note's first --max-note-chars characters>\n\nDiagnosis: <entity text>"
 and the question QUESTION_NOTE; options and orders are the same as without it. Each request also keeps the entity text
 alone (entity_state) for the LLM picker. Without --notes the context is the entity text only.
+With --notes and --note-window B (instead of --max-note-chars), the excerpt is the note from B characters before the
+mention (note[start:end]) to B characters after it, clipped where the note begins or ends. A cut inside the note moves
+outward to the nearest whitespace (at most 20 characters) and is shown as "..."; the header, question and options are
+the same as with --max-note-chars.
 """
 import argparse
 import csv
@@ -95,6 +100,36 @@ def squash(text):
 def note_context(note_text, max_chars, entity_state):
     """The DM's context with a clinical note: the note's first max_chars characters, then the entity text."""
     return f"Clinical note:\n{note_text[:max_chars]}\n\nDiagnosis: {entity_state}"
+
+
+WORD_SLACK = 20   # a window's cut moves outward at most this many characters to reach whitespace
+
+
+def note_window(note_text, start, end, b):
+    """The note from b characters before the mention (start) to b characters after it (end), clipped to the note.
+    Each cut inside the note moves outward to the nearest whitespace (at most WORD_SLACK characters; a longer word is
+    cut where it is) and is shown as "...". Returns (excerpt, clipped at the note's start, clipped at its end)."""
+    n = len(note_text)
+    lo, hi = max(0, start - b), min(n, end + b)
+    if 0 < lo and not note_text[lo - 1].isspace():
+        j = lo
+        while j > max(0, lo - WORD_SLACK) and not note_text[j - 1].isspace():
+            j -= 1
+        if j == 0 or note_text[j - 1].isspace():
+            lo = j
+    if hi < n and not note_text[hi].isspace():
+        j = hi
+        while j < min(n, hi + WORD_SLACK) and not note_text[j].isspace():
+            j += 1
+        if j == n or note_text[j].isspace():
+            hi = j
+    text = note_text[lo:hi].strip()
+    return ("..." if lo > 0 else "") + text + ("..." if hi < n else ""), start - b < 0, end + b > n
+
+
+def window_context(note_text, start, end, b, entity_state):
+    """The DM's context with a note window: the note around the mention (note_window), then the entity text."""
+    return f"Clinical note:\n{note_window(note_text, start, end, b)[0]}\n\nDiagnosis: {entity_state}"
 
 
 def merged_context(entity, query):
@@ -216,8 +251,18 @@ def cmd_build(args):
         sys.exit(f"STOPPED: --top must be at least 2 (a choice needs two options), got {args.top}; nothing was written")
     top = args.top
     notes = None
+    if args.note_window is not None and args.max_note_chars is not None:
+        sys.exit("STOPPED: give --max-note-chars (the note's start) or --note-window (around the entity), not both; "
+                 "nothing was written")
+    if (args.note_window is not None or args.max_note_chars is not None) and not args.notes:
+        sys.exit("STOPPED: --max-note-chars and --note-window need --notes; nothing was written")
+    window = args.note_window
+    if window is None and args.max_note_chars is None:
+        args.max_note_chars = 3000   # the default cut: the note's first 3000 characters
     if args.notes:   # the clinical note in the DM's context
-        if args.max_note_chars < 1:
+        if window is not None and window < 1:
+            sys.exit("STOPPED: --note-window must be 1 or more; nothing was written")
+        if window is None and args.max_note_chars < 1:
             sys.exit("STOPPED: --max-note-chars must be 1 or more; nothing was written")
         if "note_id" not in data[0]:
             sys.exit(f"STOPPED: --notes needs note_id/start/end on every entity of {args.src}; nothing was written")
@@ -242,6 +287,7 @@ def cmd_build(args):
     lengths = {source: [] for source in SOURCES}
     retr_rank = {source: [] for source in SOURCES}
     past_cut = span_mismatch = 0
+    win_chars, clip_start, clip_end = [], 0, 0   # --note-window: excerpt lengths and windows the note's edge cut short
     for d in data:
         gt = d["ground_truth_codes"][0]
         eid = str(d["entity_id"])
@@ -250,10 +296,17 @@ def cmd_build(args):
         extra = {}
         if notes is not None:   # entity_state: the entity text alone, for the LLM picker (the context now holds the note)
             note = notes[str(d["note_id"])]
-            past_cut += d["end"] > args.max_note_chars
             span_mismatch += not squash(d["entity_text"]).startswith(squash(note[d["start"]:d["end"]]) or "\0")
             extra = {"entity_state": state}
-            state = note_context(note, args.max_note_chars, state)
+            if window is None:
+                past_cut += d["end"] > args.max_note_chars
+                state = note_context(note, args.max_note_chars, state)
+            else:
+                excerpt, at_start, at_end = note_window(note, d["start"], d["end"], window)
+                win_chars.append(len(excerpt))
+                clip_start += at_start
+                clip_end += at_end
+                state = window_context(note, d["start"], d["end"], window, state)
         for source in SOURCES:
             ranking = list(d["rankings"][source])[:top]                  # top=None keeps the whole ranking
             rank = ranking.index(gt) + 1 if gt in ranking else None      # the retriever's rank of the reference code
@@ -305,14 +358,29 @@ def cmd_build(args):
         "note_link": "note_id" in data[0], "question": QUESTION if notes is None else QUESTION_NOTE,
         "notes": str(Path(args.notes).resolve()) if notes is not None else None,
         "notes_sha256": sha(args.notes) if notes is not None else None,
-        "max_note_chars": args.max_note_chars if notes is not None else None,
-        **({"mention_past_cut": past_cut, "span_mismatch": span_mismatch} if notes is not None else {})})
+        "note_mode": (None if notes is None else "first" if window is None else "window"),
+        "max_note_chars": args.max_note_chars if notes is not None and window is None else None,
+        "note_window": window if notes is not None else None,
+        **({"span_mismatch": span_mismatch} if notes is not None else {}),
+        **({"mention_past_cut": past_cut} if notes is not None and window is None else {}),
+        **({"window_chars_min_median_max": [min(win_chars), statistics.median(win_chars), max(win_chars)],
+            "windows_clipped_at_note_start": clip_start, "windows_clipped_at_note_end": clip_end}
+           if notes is not None and window is not None else {})})
     print(f"options: {'code + ' + option_text if desc else 'bare codes'}; {'whole lists' if top is None else f'top {top} per list'}")
     if notes is not None:
-        print(f"context: the clinical note's first {args.max_note_chars} characters, then 'Diagnosis: <entity text>'; "
-              f"question: {QUESTION_NOTE!r}")
-        print(f"  {len({str(d['note_id']) for d in data})} notes; mention past the cut (not in the excerpt): {past_cut} of "
-              f"{len(data)} entities; note text at start:end differs from entity_text: {span_mismatch}")
+        n_notes = len({str(d['note_id']) for d in data})
+        if window is None:
+            print(f"context: the clinical note's first {args.max_note_chars} characters, then 'Diagnosis: <entity text>'; "
+                  f"question: {QUESTION_NOTE!r}")
+            print(f"  {n_notes} notes; mention past the cut (not in the excerpt): {past_cut} of "
+                  f"{len(data)} entities; note text at start:end differs from entity_text: {span_mismatch}")
+        else:
+            print(f"context: the clinical note from {window} characters before the entity to {window} after it (cuts "
+                  f"moved to whitespace, shown as '...'), then 'Diagnosis: <entity text>'; question: {QUESTION_NOTE!r}")
+            print(f"  {n_notes} notes; excerpt characters min/median/max {min(win_chars)}/{statistics.median(win_chars):g}/"
+                  f"{max(win_chars)}; fewer than {window} characters before the entity (note starts first): {clip_start}, "
+                  f"after it (note ends first): {clip_end} of {len(data)} entities; note text at start:end differs "
+                  f"from entity_text: {span_mismatch}")
         if span_mismatch:
             print(f"WARNING: {span_mismatch} mentions do not match their note at start:end (5% or more stops the build)")
     print(f"wrote {len(rows)} requests for {len(data)} entities ({sum(r['n_options'] for r in rows)} options in all) -> {out/'requests.jsonl'}")
@@ -502,7 +570,13 @@ def cmd_report(args):
     cut = json.loads((out / "build_meta.json").read_text()) if (out / "build_meta.json").exists() else {}
     text = "codes with descriptions" if any(r.get("option_text", "code") != "code" for r in reqs.values()) else "bare codes"
     lists = "whole retrieval lists" if tops == {None} else f"the retriever's top {'/'.join(map(str, sorted(t or 0 for t in tops)))}"
-    md = [f"# Decision models re-ranking {lists} (no notes, {text})" + (" - SMOKE TEST (a small sample; not results)" if args.smoke else ""), "",
+    if not cut.get("notes_sha256"):
+        note_desc = "no notes"
+    elif cut.get("note_mode") == "window":
+        note_desc = f"note: {cut['note_window']} characters each side of the entity"
+    else:
+        note_desc = f"note: its first {cut.get('max_note_chars')} characters"
+    md = [f"# Decision models re-ranking {lists} ({note_desc}, {text})" + (" - SMOKE TEST (a small sample; not results)" if args.smoke else ""), "",
           ("Each request gives the model every code in one source's ranking. " if tops == {None} else
            f"Each request gives the model the first {'/'.join(map(str, sorted(t or 0 for t in tops)))} codes of one source's ranking "
            "(a reference code ranked lower is not an option and counts as a miss). ") + "hit@k: the reference code is among the model's k most "
@@ -610,7 +684,11 @@ if __name__ == "__main__":
                    "(default: the whole list)")
     b.add_argument("--notes", help="notes.jsonl (note_id, note_text): the context is the entity's clinical note (its first "
                    "--max-note-chars characters), then the entity text; default: the entity text only")
-    b.add_argument("--max-note-chars", type=int, default=3000, help="with --notes: how much of the note (default 3000)")
+    b.add_argument("--max-note-chars", type=int, default=None,
+                   help="with --notes: the note's first N characters (default 3000)")
+    b.add_argument("--note-window", type=int, default=None, metavar="B",
+                   help="with --notes: instead of the note's start, the note from B characters before the entity to B "
+                        "after it (clipped where the note ends; not with --max-note-chars)")
     r = sub.add_parser("report"); r.add_argument("--run-dir", required=True)
     r.add_argument("--smoke", action="store_true", help="report the smoke-test predictions (written as *_smoke.csv/.md)")
     r.add_argument("--sources", type=parse_sources, default=None, metavar="'A B'",

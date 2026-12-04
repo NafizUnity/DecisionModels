@@ -230,6 +230,17 @@ that does not belong to the data), and prints how many mentions lie past the cut
 
     bash realdata_run.sh --desc --note --name drex_med_desc_note3000 --models "DREX MEDDECIDER31"
 
+**With a note window around the entity** (`--note-window B`, instead of `--max-note-chars`). The excerpt is the note
+from B characters before the mention to B characters after it (`note[start-B : end+B]`), so the mention is always in
+it. Where the note begins or ends within B characters, the window simply stops there. A cut inside the note moves
+outward to the nearest whitespace (at most 20 characters, so no half-words) and is shown as `...`. The header
+("Clinical note:"), the "Diagnosis:" line, the question and the options are the same as with the first-N cut, so the
+runs compare directly. The build prints the excerpt lengths and how many windows the note's start or end cut short,
+and records them in `build_meta.json` (`note_mode: window`, `note_window: B`). `realdata_run.sh` names the folder
+`..._notewin500` (`--note-window` implies `--note`) and does not reuse a folder built with another B or with a first-N cut.
+
+    bash realdata_run.sh --desc --note-window 500 --name drex_med_desc_notewin500 --models "DREX MEDDECIDER31" --sources rrf_csv+fsn+syn
+
 ## 4. Smoke test (about 260 requests per model)
 
     for m in ELEPHANT DREX CLEF; do $PY -u run_decision_model.py run $m --gpu 0 --run-dir $RUN --weights-dir $MODELS --stride 100; done
