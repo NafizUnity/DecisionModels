@@ -22,6 +22,11 @@ Without --top, requests and option orders are exactly those of the whole-list ru
 With --notes, the context is "Clinical note:\n<the note's first --max-note-chars characters>\n\nDiagnosis: <entity text>"
 and the question QUESTION_NOTE; options and orders are the same as without it. Each request also keeps the entity text
 alone (entity_state) for the LLM picker. Without --notes the context is the entity text only.
+With --descriptions and --synonyms N, each option also lists up to N SNOMED terms from the same index:
+"<description> (also: t1; t2; t3)". Terms come from maps whose rule for the code is always_true and whose mapping_mode
+is automatic or error (see load_synonyms); --synonym-pick fixed gives every entity the same terms (most general first),
+match the terms sharing the most words with the entity text. The build prints the request sizes and warns when a list
+may exceed a 16,000-token limit.
 With --notes and --note-window B (instead of --max-note-chars), the excerpt is the note from B characters before the
 mention (note[start:end]) to B characters after it, clipped where the note begins or ends. A cut inside the note moves
 outward to the nearest whitespace (at most 20 characters) and is shown as "..."; the header, question and options are
@@ -234,6 +239,106 @@ def load_descriptions(path):
     return desc
 
 
+SYN_PICKS = ("fixed", "match")
+OVERLONG_WARN_TOKENS = 14000   # build warning: a request above this (characters / 4) may exceed a 16,000-token limit
+# SNOMED maps kept for synonyms: the rule pointing at the code is unconditional (always_true), and the map's
+# mapping_mode is automatic or error. mapping_mode is undocumented in the index; our reading of the counts: "error"
+# and "needs_review" together match the maps whose advice carries modifiers (e.g. "additional code may be needed"), so
+# their terms still describe the coded condition; needs_context / needs_review maps depend on age, sex or review, and
+# are left out. Automatic maps, then single-code maps (groups_count 1), come first.
+SYN_MODE_RANK = {"automatic": 0, "error": 1}
+LATERALITY = {"left", "right", "bilateral", "both", "unilateral"}
+STOPWORDS = {"of", "the", "and", "or", "in", "on", "with", "without", "to", "for", "by", "a", "an", "as", "at", "due",
+             "not", "other", "unspecified", "nos", "nec", "specified", "type"}
+
+
+def plain(code):
+    """A code without dots or spaces, upper-case (E11.9 -> E119), to compare map targets with index codes."""
+    return (code or "").replace(".", "").replace(" ", "").upper()
+
+
+def syn_key(text):
+    """A term without case, spacing or laterality words (left/right/both...): 'Contusion of right toe' and
+    'Contusion of left toe' are one term."""
+    return " ".join(w for w in squash(text).replace(",", " ").split() if w not in LATERALITY)
+
+
+def content_words(text):
+    """Lower-case words of 3+ letters, minus STOPWORDS and LATERALITY, with crude endings removed (-ing, -ed, -es, -s,
+    then a final -e): bruised / bruise / bruises -> bruis, toes -> toe."""
+    out = set()
+    for w in "".join(ch if ch.isalnum() else " " for ch in (text or "").lower()).split():
+        if len(w) < 3 or w in STOPWORDS or w in LATERALITY:
+            continue
+        if w.endswith("ing") and len(w) > 5:
+            w = w[:-3]
+        elif w.endswith("ed") and len(w) > 4:
+            w = w[:-2]
+        elif w.endswith("es") and len(w) > 4:
+            w = w[:-2]
+        elif w.endswith("s") and len(w) > 3:
+            w = w[:-1]
+        if w.endswith("e") and len(w) > 4:
+            w = w[:-1]
+        out.add(w)
+    return out
+
+
+def load_synonyms(path, desc):
+    """code -> its SNOMED terms in the fixed order: [(term, words)]. Kept: maps whose rule for the code is always_true
+    and whose mapping_mode is automatic or error; one term per laterality-free wording; not a copy of the code's own
+    descriptions. Fixed order: automatic before error, single-code maps first, preferred before accepted terms, then
+    the fewest words beyond the code's description (the most general), then shorter, then alphabetical. The shown term
+    has its laterality words removed (its first letter upper-case)."""
+    out, kept_maps, all_maps = {}, 0, 0
+    with open(path, encoding="utf8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            code = rec.get("code")
+            if code not in desc:
+                continue
+            own = {syn_key(rec.get("long_description")), syn_key(rec.get("short_description"))}
+            base = content_words(desc[code])
+            cand = {}
+            for m in rec.get("snomed_maps") or []:
+                all_maps += 1
+                sn = (m or {}).get("snomed") or {}
+                mode = SYN_MODE_RANK.get(sn.get("mapping_mode"))
+                rules = [((r.get("mapRule") or {}).get("type")) for g in sn.get("groups_full") or []
+                         for r in g.get("rules") or [] if plain(r.get("mapTarget")) == plain(code)]
+                if mode is None or not rules or any(t != "always_true" for t in rules):
+                    continue
+                kept_maps += 1
+                multi = int((sn.get("groups_count") or 1) > 1)
+                for s in (sn.get("ca_terms") or {}).get("synonyms") or []:
+                    k = syn_key(s.get("term"))
+                    if not k or k in own:
+                        continue
+                    shown = k[0].upper() + k[1:]
+                    words = content_words(k)
+                    sort = (mode, multi, 0 if s.get("acceptability_type") == "preferred" else 1, len(words - base),
+                            len(k), k)
+                    if k not in cand or sort < cand[k][0]:
+                        cand[k] = (sort, shown, words)
+            out[code] = [(shown, words) for _, shown, words in sorted(cand.values())]
+    return out, kept_maps, all_maps
+
+
+def pick_synonyms(terms, n, pick, entity_words):
+    """The n terms to show: the first n in the fixed order, or (match) those sharing the most words with the
+    entity text, ties and the rest in the fixed order."""
+    if pick == "match":
+        order = sorted(range(len(terms)), key=lambda i: (-len(terms[i][1] & entity_words), i))
+        return [terms[i][0] for i in order[:n]]
+    return [t for t, _ in terms[:n]]
+
+
+def option_with_synonyms(description, synonyms):
+    return description + (f" (also: {'; '.join(synonyms)})" if synonyms else "")
+
+
 def cmd_build(args):
     data = json.load(open(args.src, encoding="utf8"))
     out = Path(args.run_dir).resolve()
@@ -283,6 +388,18 @@ def cmd_build(args):
         if missing:
             sys.exit(f"STOPPED: {len(missing)} list code(s) have no description in {args.descriptions} "
                      f"(first: {missing[:20]}); run check_descriptions.py. Nothing was written")
+    syn = None
+    if args.synonyms is not None:   # SNOMED terms appended to each option's description
+        if not desc:
+            sys.exit("STOPPED: --synonyms needs --descriptions (the same index holds the synonyms); nothing was written")
+        if args.synonyms < 1:
+            sys.exit("STOPPED: --synonyms must be 1 or more; nothing was written")
+        listed = {c for d in data for s_ in SOURCES for c in d["rankings"][s_][:top]}
+        syn, kept_maps, all_maps = load_synonyms(args.descriptions, {c: desc[c] for c in listed})
+        option_text = f"long_description+{args.synonyms}_synonyms_{args.synonym_pick}"
+    elif args.synonym_pick != "fixed":
+        sys.exit("STOPPED: --synonym-pick needs --synonyms N; nothing was written")
+    req_chars, shown_syn = [], []   # characters of each request (context + every option), synonyms shown per option
     rows = []
     lengths = {source: [] for source in SOURCES}
     retr_rank = {source: [] for source in SOURCES}
@@ -307,11 +424,24 @@ def cmd_build(args):
                 clip_start += at_start
                 clip_end += at_end
                 state = window_context(note, d["start"], d["end"], window, state)
+        option_of, n_syn = {}, {}   # code -> its option text for this entity (synonyms may depend on the entity text)
+        if desc:
+            words = content_words(f"{d['entity_text']} {d.get('query_text') or ''}") if syn is not None else set()
+            for c in {c for s_ in SOURCES for c in d["rankings"][s_][:top]}:
+                if syn is None:
+                    option_of[c] = desc[c]
+                else:
+                    chosen = pick_synonyms(syn.get(c, []), args.synonyms, args.synonym_pick, words)
+                    option_of[c], n_syn[c] = option_with_synonyms(desc[c], chosen), len(chosen)
         for source in SOURCES:
             ranking = list(d["rankings"][source])[:top]                  # top=None keeps the whole ranking
             rank = ranking.index(gt) + 1 if gt in ranking else None      # the retriever's rank of the reference code
             lengths[source].append(len(ranking))
             retr_rank[source].append(rank)
+            if desc:
+                req_chars.append(len(state) + sum(len(c) + len(option_of[c]) + 6 for c in ranking))
+                if syn is not None:
+                    shown_syn.extend(n_syn[c] for c in ranking)
             for order in ORDERS:
                 # the shuffle seed keeps "all" for whole lists, so those runs reproduce the earlier option orders
                 codes = order_for(ranking, order, f"{eid}|{source}", "all" if top is None else f"top{top}")
@@ -324,7 +454,7 @@ def cmd_build(args):
                              "top": top,
                              "record": {"state": state, "questions": {lh_core.QUESTION_ID: {
                                  "type": "choice", "instructions": QUESTION if notes is None else QUESTION_NOTE,
-                                 "criteria": {c: desc[c] if desc else None for c in codes}}}}})
+                                 "criteria": {c: option_of[c] if desc else None for c in codes}}}}})
     held = "a source's whole ranking" if top is None else f"the first {top} codes of a source's ranking"
     if n_cut:
         held += (f" ({n_cut} lists held more than {MAX_OPTIONS} codes, up to {longest}: only their first {MAX_OPTIONS} "
@@ -354,6 +484,12 @@ def cmd_build(args):
         "src": str(Path(args.src).resolve()), "src_sha256": sha(args.src), "option_text": option_text,
         "descriptions": str(Path(args.descriptions).resolve()) if desc else None,
         "descriptions_sha256": sha(args.descriptions) if desc else None, "top": top, "requests": len(rows),
+        "synonyms": args.synonyms if syn is not None else None,
+        "synonym_pick": args.synonym_pick if syn is not None else None,
+        **({"synonym_maps_kept": kept_maps, "synonym_maps_seen": all_maps,
+            "synonyms_shown_per_option_mean": round(sum(shown_syn) / max(1, len(shown_syn)), 3)} if syn is not None else {}),
+        **({"request_chars_median_p90_max": [statistics.median(req_chars), sorted(req_chars)[int(0.9 * (len(req_chars) - 1))],
+                                             max(req_chars)]} if req_chars else {}),
         "max_options_read": MAX_OPTIONS, "lists_cut_to_max": n_cut, "longest_list_in_src": longest,
         "note_link": "note_id" in data[0], "question": QUESTION if notes is None else QUESTION_NOTE,
         "notes": str(Path(args.notes).resolve()) if notes is not None else None,
@@ -367,6 +503,19 @@ def cmd_build(args):
             "windows_clipped_at_note_start": clip_start, "windows_clipped_at_note_end": clip_end}
            if notes is not None and window is not None else {})})
     print(f"options: {'code + ' + option_text if desc else 'bare codes'}; {'whole lists' if top is None else f'top {top} per list'}")
+    if syn is not None:
+        print(f"  synonyms: up to {args.synonyms} per option ({args.synonym_pick}); SNOMED maps kept {kept_maps} of "
+              f"{all_maps} for the listed codes; shown per option: mean {sum(shown_syn) / max(1, len(shown_syn)):.2f}, "
+              f"none for {sum(x == 0 for x in shown_syn)} of {len(shown_syn)} options")
+    if req_chars:
+        rc = sorted(req_chars)
+        big = sum(x / 4 > OVERLONG_WARN_TOKENS for x in rc)
+        print(f"  request size (context + all options), characters: median {statistics.median(rc):g}, p90 "
+              f"{rc[int(0.9 * (len(rc) - 1))]}, max {rc[-1]}; about {rc[-1] // 4} tokens at most (characters / 4)")
+        if big:
+            print(f"WARNING: {big} of {len(rc)} lists are above about {OVERLONG_WARN_TOKENS} tokens (characters / 4); "
+                  f"a model with a 16,000-token limit (Drex, Clef) may mark them 'overlong', and a run stops when more "
+                  f"than 20% are. MedDecider reads only 10 options and is not affected.")
     if notes is not None:
         n_notes = len({str(d['note_id']) for d in data})
         if window is None:
@@ -569,6 +718,8 @@ def cmd_report(args):
               + ", ".join(f"{NAMES[m]} {n}" for m, n in capped.items()))
     cut = json.loads((out / "build_meta.json").read_text()) if (out / "build_meta.json").exists() else {}
     text = "codes with descriptions" if any(r.get("option_text", "code") != "code" for r in reqs.values()) else "bare codes"
+    if cut.get("synonyms"):
+        text += f" + up to {cut['synonyms']} SNOMED synonyms ({cut.get('synonym_pick')})"
     lists = "whole retrieval lists" if tops == {None} else f"the retriever's top {'/'.join(map(str, sorted(t or 0 for t in tops)))}"
     if not cut.get("notes_sha256"):
         note_desc = "no notes"
@@ -684,6 +835,12 @@ if __name__ == "__main__":
                    "(default: the whole list)")
     b.add_argument("--notes", help="notes.jsonl (note_id, note_text): the context is the entity's clinical note (its first "
                    "--max-note-chars characters), then the entity text; default: the entity text only")
+    b.add_argument("--synonyms", type=int, default=None, metavar="N",
+                   help="with --descriptions: add up to N SNOMED terms from the same index to each option, as "
+                        "'<description> (also: t1; t2)'")
+    b.add_argument("--synonym-pick", default="fixed", choices=SYN_PICKS,
+                   help="fixed: the same N terms for every entity (most general first); match: the N terms sharing the "
+                        "most words with the entity text (default fixed)")
     b.add_argument("--max-note-chars", type=int, default=None,
                    help="with --notes: the note's first N characters (default 3000)")
     b.add_argument("--note-window", type=int, default=None, metavar="B",

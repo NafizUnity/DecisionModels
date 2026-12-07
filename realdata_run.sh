@@ -12,6 +12,10 @@
 #   bash realdata_run.sh --desc --note-window 500 --name drex_desc_notewin500   # context: the note around the entity
 #   --note-window B (implies --note; not with --max-note-chars): the note from B characters before the entity to B after
 #   it, clipped where the note begins or ends; cuts move to whitespace and show as "...". Default name ..._notewinB.
+#   bash realdata_run.sh --desc --synonyms 3 --name drex_desc_syn3   # each option: description + up to 3 SNOMED terms
+#   --synonyms N (needs --desc): "<description> (also: t1; t2; t3)" from the same INDEX; --synonym-pick fixed (default:
+#   the same terms for every entity, most general first) or match (the terms sharing most words with the entity text).
+#   Default name ..._synN (..._synNmatch). The build warns when lists may exceed a 16,000-token limit.
 #   Each model reads at most its own number of options (MedDecider 10, BioDecision 24, the others 255): from a longer
 #   list it gets the retriever's first N codes, and the report shows its hit@k above N as N/A.
 #   --sources: the build still holds all 7 sources; only the chosen ones are run and reported. Rerun later without it
@@ -19,7 +23,7 @@
 #   --ks "1,3,5,10,20,30,40": the report's hit@k cutoffs (default: 1,3,5,10,20,50,... up to K); --report-only reapplies them.
 #   --orders original: only the retriever's order (default: original and shuf1); a later run without it adds shuf1.
 #   options: --models "DREX CLEF"  --sources "A B"  --orders original  --ks "1,3,5"  --gpu 1  --name my_run (under RESULTS_DIR, or a full path)  --conf FILE  --no-smoke
-#            --note  --max-note-chars N  --note-window B
+#            --note  --max-note-chars N  --note-window B  --synonyms N  --synonym-pick fixed|match
 #            --foreground  --report-only  --smoke-only (stop after the smoke test)  --smoke-n N (smoke sample of at least N)
 #
 # Paths (data, index, models, RESULTS_DIR) come from realdata.conf (run realdata_setup.sh first). The build runs in this terminal; the model runs then
@@ -30,13 +34,15 @@ set -Eeuo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ARGS=("$@")
 CONF="$HERE/realdata.conf"; DESC=0; TOP=""; NAME=""; GPU_ARG=""; MODELS_ARG=""; SMOKE=1; FOREGROUND=0; REPORT_ONLY=0
-SMOKE_ONLY=0; SMOKE_N=""; SOURCES_ARG=""; KS_ARG=""; ORDERS_ARG=""; NOTE=0; NOTE_CHARS=3000; NOTE_CHARS_SET=0; NOTE_WIN=""
+SMOKE_ONLY=0; SMOKE_N=""; SOURCES_ARG=""; KS_ARG=""; ORDERS_ARG=""; NOTE=0; NOTE_CHARS=3000; NOTE_CHARS_SET=0; NOTE_WIN=""; SYN=""; SYN_PICK="fixed"
 while [ $# -gt 0 ]; do
     case "$1" in
         --desc) DESC=1; shift ;;
         --note) NOTE=1; shift ;;
         --max-note-chars) NOTE_CHARS="${2:?--max-note-chars needs a number}"; NOTE_CHARS_SET=1; shift 2 ;;
         --note-window) NOTE_WIN="${2:?--note-window needs a number of characters}"; NOTE=1; shift 2 ;;
+        --synonyms) SYN="${2:?--synonyms needs a number}"; shift 2 ;;
+        --synonym-pick) SYN_PICK="${2:?--synonym-pick needs fixed or match}"; shift 2 ;;
         --top) TOP="${2:?--top needs K}"; shift 2 ;;
         --models) MODELS_ARG="${2:?--models needs a list}"; shift 2 ;;
         --sources) SOURCES_ARG="${2:?--sources needs a list}"; shift 2 ;;
@@ -50,7 +56,7 @@ while [ $# -gt 0 ]; do
         --report-only) REPORT_ONLY=1; shift ;;
         --smoke-only) SMOKE_ONLY=1; FOREGROUND=1; shift ;;
         --smoke-n) SMOKE_N="${2:?--smoke-n needs a number}"; shift 2 ;;
-        -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
         *) echo "unknown option: $1 (see --help)"; exit 2 ;;
     esac
 done
@@ -66,6 +72,12 @@ GPU="${GPU_ARG:-${GPU:-0}}"; RUN_MODELS="${MODELS_ARG:-${RUN_MODELS:-ELEPHANT DR
 SMOKE_STRIDE="${SMOKE_STRIDE:-100}"; DATA="${DATA:-}"; INDEX="${INDEX:-}"; NOTES="${NOTES:-}"
 if [ -n "$TOP" ] && ! [[ "$TOP" =~ ^[0-9]+$ && "$TOP" -ge 2 ]]; then stop "--top must be a whole number of 2 or more"; fi
 [[ "$NOTE_CHARS" =~ ^[0-9]+$ && "$NOTE_CHARS" -ge 1 ]] || stop "--max-note-chars must be a whole number of 1 or more"
+if [ -n "$SYN" ]; then
+    [[ "$SYN" =~ ^[0-9]+$ && "$SYN" -ge 1 ]] || stop "--synonyms must be a whole number of 1 or more"
+    [ "$DESC" = 1 ] || stop "--synonyms needs --desc (the synonyms are added to the descriptions)"
+fi
+[[ "$SYN_PICK" =~ ^(fixed|match)$ ]] || stop "--synonym-pick must be fixed or match"
+[ -n "$SYN" ] || [ "$SYN_PICK" = fixed ] || stop "--synonym-pick needs --synonyms N"
 if [ -n "$NOTE_WIN" ]; then
     [[ "$NOTE_WIN" =~ ^[0-9]+$ && "$NOTE_WIN" -ge 1 ]] || stop "--note-window must be a whole number of 1 or more"
     [ "$NOTE_CHARS_SET" = 0 ] || stop "give --max-note-chars (the note's start) or --note-window (around the entity), not both"
@@ -93,7 +105,7 @@ PY="$(dirname "$(command -v conda)")/python"; [ -x "$PY" ] || PY=python3
 # ---- run folder -------------------------------------------------------------------------------------------------------
 RESULTS_DIR="${RESULTS_DIR:-$HERE/results}"
 if [ -z "$NAME" ]; then
-    NAME="real_$([ -n "$TOP" ] && echo "top$TOP" || echo whole_list)$([ "$DESC" = 1 ] && echo _desc || true)$([ "$NOTE" = 1 ] && { [ -n "$NOTE_WIN" ] && echo "_notewin$NOTE_WIN" || echo "_note$NOTE_CHARS"; } || true)"
+    NAME="real_$([ -n "$TOP" ] && echo "top$TOP" || echo whole_list)$([ "$DESC" = 1 ] && echo _desc || true)$([ -n "$SYN" ] && echo "_syn$SYN$([ "$SYN_PICK" = match ] && echo match || true)" || true)$([ "$NOTE" = 1 ] && { [ -n "$NOTE_WIN" ] && echo "_notewin$NOTE_WIN" || echo "_note$NOTE_CHARS"; } || true)"
 fi
 case "$NAME" in /*) RUN="$NAME" ;; *) RUN="$RESULTS_DIR/$NAME" ;; esac   # --name: a full path, or a name under RESULTS_DIR
 cd "$HERE"
@@ -149,7 +161,7 @@ fi
 # ======================================================================================================================
 # Stage 1 (this terminal): checks and build. Stage 2 (background): smoke test, full runs, report.
 if [ "${REALDATA_STAGE:-1}" = 1 ]; then
-    [ "$REPORT_ONLY" = 1 ] && say "Report only: $RUN | models $RUN_MODELS" || say "Run folder $RUN | options: $([ "$DESC" = 1 ] && echo "code + description" || echo "bare codes"); $([ -n "$TOP" ] && echo "top $TOP" || echo "whole lists"); context: $([ "$NOTE" = 1 ] && { [ -n "$NOTE_WIN" ] && echo "note ($NOTE_WIN chars each side of the entity) + entity" || echo "note (first $NOTE_CHARS chars) + entity"; } || echo "entity text") | models $RUN_MODELS | sources ${SOURCES_ARG:-all} | orders ${ORDERS_ARG:-all} | GPU $GPU"
+    [ "$REPORT_ONLY" = 1 ] && say "Report only: $RUN | models $RUN_MODELS" || say "Run folder $RUN | options: $([ "$DESC" = 1 ] && echo "code + description" || echo "bare codes")$([ -n "$SYN" ] && echo " + up to $SYN synonyms ($SYN_PICK)" || true); $([ -n "$TOP" ] && echo "top $TOP" || echo "whole lists"); context: $([ "$NOTE" = 1 ] && { [ -n "$NOTE_WIN" ] && echo "note ($NOTE_WIN chars each side of the entity) + entity" || echo "note (first $NOTE_CHARS chars) + entity"; } || echo "entity text") | models $RUN_MODELS | sources ${SOURCES_ARG:-all} | orders ${ORDERS_ARG:-all} | GPU $GPU"
     [ -d "$MODELS" ] || stop "models folder $MODELS not found: run bash realdata_setup.sh"
     if [ "$REPORT_ONLY" = 0 ]; then
         placeholder "$DATA" && stop "DATA is not set in $CONF"
@@ -159,7 +171,7 @@ if [ "${REALDATA_STAGE:-1}" = 1 ]; then
         if [ -f "$RUN/requests.jsonl" ]; then
             # reuse the build only if it was made from the same data, index, K and notes
             if ! verdict="$(DATA="$DATA" INDEX="$([ "$DESC" = 1 ] && echo "$INDEX" || true)" TOP="$TOP" \
-                    NOTES_FILE="$([ "$NOTE" = 1 ] && echo "$NOTES" || true)" NOTE_CHARS="$NOTE_CHARS" NOTE_WIN="$NOTE_WIN" "$PY" - "$RUN/build_meta.json" <<'PY'
+                    NOTES_FILE="$([ "$NOTE" = 1 ] && echo "$NOTES" || true)" NOTE_CHARS="$NOTE_CHARS" NOTE_WIN="$NOTE_WIN" SYN="$SYN" SYN_PICK="$SYN_PICK" "$PY" - "$RUN/build_meta.json" <<'PY'
 import hashlib, json, os, sys
 from pathlib import Path
 meta_path = Path(sys.argv[1])
@@ -182,6 +194,11 @@ elif notes:
     asked = ("window", int(os.environ["NOTE_WIN"])) if os.environ["NOTE_WIN"] else ("first", int(os.environ["NOTE_CHARS"]))
     say = lambda m, n: f"{n} note characters each side of the entity" if m == "window" else f"the first {n} note characters"  # noqa: E731
     if built != asked: problems.append(f"built with {say(*built)}, asked for {say(*asked)}")
+want_syn = (int(os.environ["SYN"]), os.environ["SYN_PICK"]) if os.environ["SYN"] else (None, None)
+have_syn = (meta.get("synonyms"), meta.get("synonym_pick"))
+if have_syn != want_syn:
+    problems.append(f"built with synonyms {have_syn[0] or 'none'}{' (' + have_syn[1] + ')' if have_syn[1] else ''}, asked for "
+                    f"{want_syn[0] or 'none'}{' (' + want_syn[1] + ')' if want_syn[1] else ''}")
 print("; ".join(problems) if problems else f"same inputs ({meta.get('requests')} requests)")
 sys.exit(1 if problems else 0)
 PY
@@ -190,6 +207,7 @@ PY
         else
             build=(--src "$DATA" --run-dir "$RUN")
             [ "$DESC" = 1 ] && build+=(--descriptions "$INDEX")
+            [ -n "$SYN" ] && build+=(--synonyms "$SYN" --synonym-pick "$SYN_PICK")
             [ -n "$TOP" ] && build+=(--top "$TOP")
             if [ "$NOTE" = 1 ]; then
                 if [ -n "$NOTE_WIN" ]; then build+=(--notes "$NOTES" --note-window "$NOTE_WIN")

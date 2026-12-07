@@ -241,6 +241,20 @@ and records them in `build_meta.json` (`note_mode: window`, `note_window: B`). `
 
     bash realdata_run.sh --desc --note-window 500 --name drex_med_desc_notewin500 --models "DREX MEDDECIDER31" --sources rrf_csv+fsn+syn
 
+**With SNOMED synonyms** (`--synonyms N` with `--desc`). Each option gets up to N SNOMED terms from the same index:
+`<description> (also: t1; t2; t3)`. Terms come only from maps whose rule for the code is `always_true` and whose
+`mapping_mode` is `automatic` or `error`. `mapping_mode` is not documented; our best guess from the counts is that
+`error`/`needs_review` mark maps with advice modifiers (such as "additional code may be needed"), so `error` terms still
+describe the coded condition. `needs_context` (age or sex rules) and `needs_review` maps are left out. Terms that repeat
+the code's description, or differ only by laterality (left/right/bilateral/both), are shown once, without the laterality
+word. `--synonym-pick fixed` (default) gives every entity the same terms: automatic maps first, single-code maps first,
+preferred before accepted terms, then the most general (fewest words beyond the description). `--synonym-pick match`
+shows the terms sharing the most words with the entity text (crude word endings ignored). Drex reads every option and
+MedDecider its 10, as before. The build prints the request sizes and warns when lists may exceed a 16,000-token limit
+(Drex, Clef); a run stops when more than 20% of requests are overlong, so check that line before the GPU runs.
+
+    bash realdata_run.sh --desc --synonyms 3 --name drex_med_desc_syn3 --models "DREX MEDDECIDER31" --sources rrf_csv+fsn+syn --smoke-only --smoke-n 2
+
 ## 4. Smoke test (about 260 requests per model)
 
     for m in ELEPHANT DREX CLEF; do $PY -u run_decision_model.py run $m --gpu 0 --run-dir $RUN --weights-dir $MODELS --stride 100; done
