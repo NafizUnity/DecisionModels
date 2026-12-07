@@ -339,6 +339,10 @@ def option_with_synonyms(description, synonyms):
     return description + (f" (also: {'; '.join(synonyms)})" if synonyms else "")
 
 
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
 def cmd_build(args):
     data = json.load(open(args.src, encoding="utf8"))
     out = Path(args.run_dir).resolve()
@@ -347,6 +351,12 @@ def cmd_build(args):
     if args.top is not None and args.top > MAX_OPTIONS:
         sys.exit(f"STOPPED: --top {args.top} is above {MAX_OPTIONS}, the most options the models take; nothing was written")
     n_cut, longest = cap_rankings(data)
+    origin_path = Path(args.src).with_name(Path(args.src).name + ".meta.json")
+    origin = json.loads(origin_path.read_text()) if origin_path.is_file() else {}
+    origin = origin if origin.get("made_by") == "stage2_rankings.py" else {}
+    if origin and sha(args.src) != origin.get("out_sha256"):
+        sys.exit(f"STOPPED: {args.src} differs from the file stage2_rankings.py wrote (sha256 in {origin_path.name}); "
+                 "nothing was written")
     problems = validate(data)
     if problems:
         for line in problems[:30]:
@@ -479,8 +489,10 @@ def cmd_build(args):
         for row in rows:
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
     tmp.replace(out / "requests.jsonl")
-    sha = lambda p: hashlib.sha256(Path(p).read_bytes()).hexdigest()   # noqa: E731
     lh_core.write_json_atomic(out / "build_meta.json", {
+        "ranking_origin": ({k: origin.get(k) for k in ("made_by", "stage1_run", "stage1_model", "stage1_order",
+                                                        "sources_reordered", "sources_kept_retriever_order")}
+                           if origin else None),
         "src": str(Path(args.src).resolve()), "src_sha256": sha(args.src), "option_text": option_text,
         "descriptions": str(Path(args.descriptions).resolve()) if desc else None,
         "descriptions_sha256": sha(args.descriptions) if desc else None, "top": top, "requests": len(rows),
@@ -503,6 +515,10 @@ def cmd_build(args):
             "windows_clipped_at_note_start": clip_start, "windows_clipped_at_note_end": clip_end}
            if notes is not None and window is not None else {})})
     print(f"options: {'code + ' + option_text if desc else 'bare codes'}; {'whole lists' if top is None else f'top {top} per list'}")
+    if origin:
+        print(f"  lists: stage-1 {origin['stage1_model']} order from {origin['stage1_run']} for "
+              f"{' '.join(origin['sources_reordered'])} (the 'retriever' numbers above are stage 1's); retriever order "
+              f"for {' '.join(origin['sources_kept_retriever_order']) or 'none'}")
     if syn is not None:
         print(f"  synonyms: up to {args.synonyms} per option ({args.synonym_pick}); SNOMED maps kept {kept_maps} of "
               f"{all_maps} for the listed codes; shown per option: mean {sum(shown_syn) / max(1, len(shown_syn)):.2f}, "
@@ -718,6 +734,7 @@ def cmd_report(args):
               + ", ".join(f"{NAMES[m]} {n}" for m, n in capped.items()))
     cut = json.loads((out / "build_meta.json").read_text()) if (out / "build_meta.json").exists() else {}
     text = "codes with descriptions" if any(r.get("option_text", "code") != "code" for r in reqs.values()) else "bare codes"
+    origin = cut.get("ranking_origin") or {}
     if cut.get("synonyms"):
         text += f" + up to {cut['synonyms']} SNOMED synonyms ({cut.get('synonym_pick')})"
     lists = "whole retrieval lists" if tops == {None} else f"the retriever's top {'/'.join(map(str, sorted(t or 0 for t in tops)))}"
@@ -736,6 +753,10 @@ def cmd_report(args):
           "Acc, Brier and ECE use only requests whose list holds the reference code. Clef sorts options by code, so its input "
           "is the same in both orders.", "",
           *([clef_line, ""] if clef_on else []),
+          *([f"**Stage 2:** the lists are stage-1 {NAMES.get(origin['stage1_model'], origin['stage1_model'])}'s order "
+             f"(from `{origin['stage1_run']}`) for {', '.join(origin['sources_reordered'])}, so the *Retriever* columns "
+             f"of these sources are stage 1's hit@k, the baseline to beat. Other sources keep the retriever's order.", ""]
+            if origin else []),
           *([f"**Lists cut to {cut['max_options_read']} codes:** {cut['lists_cut_to_max']} source lists held more (up to "
              f"{cut['longest_list_in_src']}); only their first {cut['max_options_read']} codes are options, so a reference "
              "code ranked lower is a miss for the models and the retriever alike.", ""] if cut.get("lists_cut_to_max") else []),

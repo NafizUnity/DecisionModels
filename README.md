@@ -255,6 +255,18 @@ MedDecider its 10, as before. The build prints the request sizes and warns when 
 
     bash realdata_run.sh --desc --synonyms 3 --name drex_med_desc_syn3 --models "DREX MEDDECIDER31" --sources rrf_csv+fsn+syn --smoke-only --smoke-n 2
 
+**Stage 2: a DM on a DM's own ranking.** `stage2_rankings.py --dm-run <finished stage-1 run>` writes a ranking file in
+the input format with each list in the stage-1 model's order (its original-order probabilities; ties to the earlier
+retriever position, as in the report). Sources the model did not run keep the retriever's list. It stops on predictions
+from another build, a smoke sample, a changed input file, a source with missing predictions, or a stage-1 hit@k that
+differs from the stage-1 `ranking_results.csv`. The file (and its `.meta.json`) goes into the stage-1 run folder; it
+holds entity text, so it stays on the server. `realdata_run.sh --data FILE --name NAME` then runs any variant on it
+(`--top 20`, with or without `--note-window`, `--synonyms`); in that report the *Retriever* columns are stage 1's hit@k.
+
+    python3 stage2_rankings.py --dm-run $RESULTS_DIR/drex_med_desc_notewin500
+    bash realdata_run.sh --data $RESULTS_DIR/drex_med_desc_notewin500/stage2_rankings_DREX.json --name drex2_top20_desc \
+        --desc --top 20 --orders original --models DREX --sources "rrf_csv+fsn rrf_fsn+syn rrf_csv+fsn+syn" --ks "1,3,5,10,20"
+
 ## 4. Smoke test (about 260 requests per model)
 
     for m in ELEPHANT DREX CLEF; do $PY -u run_decision_model.py run $m --gpu 0 --run-dir $RUN --weights-dir $MODELS --stride 100; done

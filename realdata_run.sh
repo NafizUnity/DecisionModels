@@ -16,6 +16,8 @@
 #   --synonyms N (needs --desc): "<description> (also: t1; t2; t3)" from the same INDEX; --synonym-pick fixed (default:
 #   the same terms for every entity, most general first) or match (the terms sharing most words with the entity text).
 #   Default name ..._synN (..._synNmatch). The build warns when lists may exceed a 16,000-token limit.
+#   --data FILE (needs --name): use this ranking file instead of DATA in the config, e.g. a stage-2 file from
+#   stage2_rankings.py (each list in a stage-1 DM run's order); then the report's Retriever columns are stage 1's.
 #   Each model reads at most its own number of options (MedDecider 10, BioDecision 24, the others 255): from a longer
 #   list it gets the retriever's first N codes, and the report shows its hit@k above N as N/A.
 #   --sources: the build still holds all 7 sources; only the chosen ones are run and reported. Rerun later without it
@@ -24,6 +26,7 @@
 #   --orders original: only the retriever's order (default: original and shuf1); a later run without it adds shuf1.
 #   options: --models "DREX CLEF"  --sources "A B"  --orders original  --ks "1,3,5"  --gpu 1  --name my_run (under RESULTS_DIR, or a full path)  --conf FILE  --no-smoke
 #            --note  --max-note-chars N  --note-window B  --synonyms N  --synonym-pick fixed|match
+#            --data FILE
 #            --foreground  --report-only  --smoke-only (stop after the smoke test)  --smoke-n N (smoke sample of at least N)
 #
 # Paths (data, index, models, RESULTS_DIR) come from realdata.conf (run realdata_setup.sh first). The build runs in this terminal; the model runs then
@@ -34,13 +37,14 @@ set -Eeuo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ARGS=("$@")
 CONF="$HERE/realdata.conf"; DESC=0; TOP=""; NAME=""; GPU_ARG=""; MODELS_ARG=""; SMOKE=1; FOREGROUND=0; REPORT_ONLY=0
-SMOKE_ONLY=0; SMOKE_N=""; SOURCES_ARG=""; KS_ARG=""; ORDERS_ARG=""; NOTE=0; NOTE_CHARS=3000; NOTE_CHARS_SET=0; NOTE_WIN=""; SYN=""; SYN_PICK="fixed"
+SMOKE_ONLY=0; SMOKE_N=""; SOURCES_ARG=""; KS_ARG=""; ORDERS_ARG=""; NOTE=0; NOTE_CHARS=3000; NOTE_CHARS_SET=0; NOTE_WIN=""; SYN=""; SYN_PICK="fixed"; DATA_ARG=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --desc) DESC=1; shift ;;
         --note) NOTE=1; shift ;;
         --max-note-chars) NOTE_CHARS="${2:?--max-note-chars needs a number}"; NOTE_CHARS_SET=1; shift 2 ;;
         --note-window) NOTE_WIN="${2:?--note-window needs a number of characters}"; NOTE=1; shift 2 ;;
+        --data) DATA_ARG="${2:?--data needs a ranking file}"; shift 2 ;;
         --synonyms) SYN="${2:?--synonyms needs a number}"; shift 2 ;;
         --synonym-pick) SYN_PICK="${2:?--synonym-pick needs fixed or match}"; shift 2 ;;
         --top) TOP="${2:?--top needs K}"; shift 2 ;;
@@ -56,7 +60,7 @@ while [ $# -gt 0 ]; do
         --report-only) REPORT_ONLY=1; shift ;;
         --smoke-only) SMOKE_ONLY=1; FOREGROUND=1; shift ;;
         --smoke-n) SMOKE_N="${2:?--smoke-n needs a number}"; shift 2 ;;
-        -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,35p' "$0"; exit 0 ;;
         *) echo "unknown option: $1 (see --help)"; exit 2 ;;
     esac
 done
@@ -69,9 +73,10 @@ placeholder() { [[ -z "$1" || "$1" == /path/to/* ]]; }
 source "$CONF"
 : "${BASE:?BASE is not set in $CONF}"; MODELS="${MODELS:-$BASE/models}"
 GPU="${GPU_ARG:-${GPU:-0}}"; RUN_MODELS="${MODELS_ARG:-${RUN_MODELS:-ELEPHANT DREX CLEF BIODECISION MEDDECIDER27 MEDDECIDER31}}"; RUN_MODELS="${RUN_MODELS^^}"
-SMOKE_STRIDE="${SMOKE_STRIDE:-100}"; DATA="${DATA:-}"; INDEX="${INDEX:-}"; NOTES="${NOTES:-}"
+SMOKE_STRIDE="${SMOKE_STRIDE:-100}"; DATA="${DATA:-}"; [ -n "$DATA_ARG" ] && DATA="$(cd "$(dirname "$DATA_ARG")" 2>/dev/null && pwd)/$(basename "$DATA_ARG")"; INDEX="${INDEX:-}"; NOTES="${NOTES:-}"
 if [ -n "$TOP" ] && ! [[ "$TOP" =~ ^[0-9]+$ && "$TOP" -ge 2 ]]; then stop "--top must be a whole number of 2 or more"; fi
 [[ "$NOTE_CHARS" =~ ^[0-9]+$ && "$NOTE_CHARS" -ge 1 ]] || stop "--max-note-chars must be a whole number of 1 or more"
+[ -z "$DATA_ARG" ] || [ -n "$NAME" ] || stop "--data needs --name (a folder of its own for runs on that file)"
 if [ -n "$SYN" ]; then
     [[ "$SYN" =~ ^[0-9]+$ && "$SYN" -ge 1 ]] || stop "--synonyms must be a whole number of 1 or more"
     [ "$DESC" = 1 ] || stop "--synonyms needs --desc (the synonyms are added to the descriptions)"
