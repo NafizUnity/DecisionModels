@@ -737,6 +737,7 @@ def cmd_report(args):
     origin = cut.get("ranking_origin") or {}
     if cut.get("synonyms"):
         text += f" + up to {cut['synonyms']} SNOMED synonyms ({cut.get('synonym_pick')})"
+    hier = cut if cut.get("made_by") == "hier_build.py" else {}
     lists = "whole retrieval lists" if tops == {None} else f"the retriever's top {'/'.join(map(str, sorted(t or 0 for t in tops)))}"
     if not cut.get("notes_sha256"):
         note_desc = "no notes"
@@ -753,6 +754,13 @@ def cmd_report(args):
           "Acc, Brier and ECE use only requests whose list holds the reference code. Clef sorts options by code, so its input "
           "is the same in both orders.", "",
           *([clef_line, ""] if clef_on else []),
+          *([f"**Hierarchical step ({hier['level']} level, hier_build.py):** options are "
+             + {"chapter": "the chapters of stage 1's list", "category": "the categories (first 3 characters) of the chosen "
+                "chapter(s)", "code": "the codes of the chosen categor(ies)"}[hier["level"]]
+             + f"; previous step: {hier['previous_step'] if isinstance(hier['previous_step'], str) else hier['previous_step']['run']}. "
+             f"Hit@k is at the {hier['level']} level, over all entities (a reference that is not an option is a miss). The "
+             f"*Retriever* columns are stage 1's score order of the same options (stage 1: `{hier['stage1_run']}`).", ""]
+            if hier else []),
           *([f"**Stage 2:** the lists are stage-1 {NAMES.get(origin['stage1_model'], origin['stage1_model'])}'s order "
              f"(from `{origin['stage1_run']}`) for {', '.join(origin['sources_reordered'])}, so the *Retriever* columns "
              f"of these sources are stage 1's hit@k, the baseline to beat. Other sources keep the retriever's order.", ""]

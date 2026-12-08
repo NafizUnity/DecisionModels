@@ -263,6 +263,20 @@ differs from the stage-1 `ranking_results.csv`. The file (and its `.meta.json`) 
 holds entity text, so it stays on the server. `realdata_run.sh --data FILE --name NAME` then runs any variant on it
 (`--top 20`, with or without `--note-window`, `--synonyms`); in that report the *Retriever* columns are stage 1's hit@k.
 
+**Hierarchical steps on a stage-1 run** (`hier_build.py`). From a finished whole-list run, it writes a run folder for one
+level: chapter, category (first 3 characters, the index's `cat3`) or code. Options come from stage 1's list, grouped
+by the index hierarchy; a group's score is the sum of its codes' stage-1 probabilities. The category step keeps the
+chosen chapter(s) (`--chapter-from sum|none|<chapter run>`), the code step the chosen categories
+(`--category-from sum|<category run>`, `--beam B`), with only the listed codes or every code of those categories in the
+index (`--expand list|index`). The question names the level; `--context same|entity` keeps stage 1's context or
+only the entity text; code steps take `--synonyms`. Each step is run with `realdata_run.sh --prebuilt --name <folder>`
+(Drex: a step can have a single option, which MedDecider does not take). In its report, hit@k is at that level over
+all entities, and *Retriever* is stage 1's score order of the same options. The build prints the ceiling (entities
+whose reference is still an option), stage 1's @1 on those options and the level of stage 1's top code.
+
+    python3 hier_build.py --stage1 $RUN1 --index $INDEX --level chapter --out $RESULTS_DIR/h_chapter
+    bash realdata_run.sh --prebuilt --name $RESULTS_DIR/h_chapter --models DREX --orders original --ks "1,3,5,10,20"
+
     python3 stage2_rankings.py --dm-run $RESULTS_DIR/drex_med_desc_notewin500
     bash realdata_run.sh --data $RESULTS_DIR/drex_med_desc_notewin500/stage2_rankings_DREX.json --name drex2_top20_desc \
         --desc --top 20 --orders original --models DREX --sources "rrf_csv+fsn rrf_fsn+syn rrf_csv+fsn+syn" --ks "1,3,5,10,20"
