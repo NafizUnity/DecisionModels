@@ -49,9 +49,9 @@ def main():
                       "rankings": retriever_rankings(reqs.values())})
     first = steps[0]["meta"]
     for st in steps[1:]:
-        for k in ("stage1_predictions_sha256", "index_sha256", "stage1_model"):
+        for k in ("stage1_predictions_sha256", "index_sha256", "stage1_model", "stage1_top"):
             if st["meta"].get(k) != first.get(k):
-                stop(f"{st['run']} and {steps[0]['run']} differ in {k}: steps must share stage 1 and the index")
+                stop(f"{st['run']} and {steps[0]['run']} differ in {k}: steps must share stage 1, the index and --stage1-top")
     if first.get("stage1_model") != args.model:
         stop(f"the steps were built on stage-1 {first.get('stage1_model')} predictions; use --model {first.get('stage1_model')}")
     for a, b in zip(steps, steps[1:]):
@@ -76,6 +76,7 @@ def main():
         stop(f"the stage-1 predictions in {s1} have changed since the steps were built")
     rankings1 = retriever_rankings(reqs1.values())
     limit = lh_core.MODELS_INFO[args.model]["max_options"]
+    top_k = first.get("stage1_top")   # the steps used only stage 1's top K codes (None: the whole list)
 
     common = set.intersection(*(set(st["meta"]["sources"]) for st in steps))
     if args.sources:
@@ -115,7 +116,8 @@ def main():
             truth[e] = {"code": gt, "category": c3, "chapter": ch}
         table = []
         # stage 1: its top code, and the top group by summed probability
-        tops, summed = {lv: 0 for lv in LEVELS}, {lv: 0 for lv in LEVELS}
+        tops, summed, summed_k = ({lv: 0 for lv in LEVELS} for _ in range(3))
+        in_k = 0
         for e in done:
             r1 = reqs1[f"{e}|{s}|original"]
             p1 = preds1[f"{e}|{s}|original"]
@@ -124,14 +126,21 @@ def main():
             pick = levels_of_pick("code", order1[0])
             for lv in LEVELS:
                 tops[lv] += pick[lv] is not None and pick[lv] == truth[e][lv]
+            in_k += bool(top_k) and truth[e]["code"] in order1[:top_k]
             for lv, f in (("chapter", lambda c: hier.get(c, (None, None))[0]),
                           ("category", lambda c: hier.get(c, (None, None))[1]), ("code", lambda c: c)):
                 g = by_score(order1, p1["probabilities"], f)
                 summed[lv] += bool(g) and g[0] == truth[e][lv]
+                if top_k:
+                    g = by_score(order1[:top_k], p1["probabilities"], f)
+                    summed_k[lv] += bool(g) and g[0] == truth[e][lv]
         table.append({"row": f"stage 1: {NAMES[args.model]}'s top code", **{lv: tops[lv] / n for lv in LEVELS},
                       "ceiling": None, "acc_reachable": None})
         table.append({"row": "stage 1: top group by summed probability", **{lv: summed[lv] / n for lv in LEVELS},
                       "ceiling": None, "acc_reachable": None})
+        if top_k:
+            table.append({"row": f"stage 1: top group by summed probability over its top {top_k} codes",
+                          **{lv: summed_k[lv] / n for lv in LEVELS}, "ceiling": in_k / n, "acc_reachable": None})
         for st in steps:
             lv0 = st["level"]
             right = {lv: 0 for lv in LEVELS}
@@ -176,7 +185,9 @@ def main():
             "Each cell is the share of all entities whose pick is right at that level (a category pick implies its "
             "chapter, a code pick its category and chapter); blank = below the step's level. *ceiling* = the reference "
             "was one of the step's options; *acc | reachable* = the step's accuracy at its own level among those. "
-            "Stage-1 rows: its top code, and the top chapter / category / code by summed probability. Original order.\n"]
+            "Stage-1 rows: its top code, and the top chapter / category / code by summed probability"
+            + (f" (over its whole list, and over its top {top_k} codes, which the steps used; that row's ceiling = the "
+               f"reference code is among those {top_k})" if top_k else "") + ". Original order.\n"]
     (out / "hier_steps.md").write_text("\n".join(head + md) + "\n", encoding="utf8")
     print(f"saved {out / 'hier_steps.md'}")
     print(f"saved {out / 'hier_steps.csv'}")

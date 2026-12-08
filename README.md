@@ -268,7 +268,8 @@ level: chapter, category (first 3 characters, the index's `cat3`) or code. Optio
 by the index hierarchy; a group's score is the sum of its codes' stage-1 probabilities. The category step keeps the
 chosen chapter(s) (`--chapter-from sum|none|<chapter run>`), the code step the chosen categories
 (`--category-from sum|<category run>`, `--beam B`), with only the listed codes or every code of those categories in the
-index (`--expand list|index`). The question names the level; `--context same|entity` keeps stage 1's context or
+index (`--expand list|index`). `--stage1-top K` uses only stage 1's K most likely codes in place of its whole list
+(the same K at every step of a chain; checked). The question names the level; `--context same|entity` keeps stage 1's context or
 only the entity text; code steps take `--synonyms`. Each step is run with `realdata_run.sh --prebuilt --name <folder>`
 (Drex: a step can have a single option, which MedDecider does not take). In its report, hit@k is at that level over
 all entities, and *Retriever* is stage 1's score order of the same options. The build prints the ceiling (entities

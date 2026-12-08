@@ -19,6 +19,9 @@ the sum of its codes' probabilities.
                     code of those categories in the index
                     (category by category, best first; in code order within each). --category-from sum (the top --beam categories
                     by score over the whole list), or RUN (the top --beam of a category-level DM run)
+  --stage1-top K    use only stage 1's K most likely codes (its own probability order) in place of the whole list: the
+                    chapters, categories, listed codes and group scores all come from those K codes. Every step of a
+                    chain must use the same K (checked). Default: the whole list the model read.
 The question names the level ("which ICD-10-CA chapter / category (first three characters) / code best matches..."),
 with or without "Based on the clinical note as context" as in stage 1. --context same keeps stage 1's context (e.g. its
 note window); --context entity gives the entity text only. Code-level options can carry --synonyms N as in the build.
@@ -140,6 +143,8 @@ def main():
     ap.add_argument("--chapter-from", default="sum", help="category level: sum, none, or a chapter-level run folder")
     ap.add_argument("--category-from", default="sum", help="code level: sum, or a category-level run folder")
     ap.add_argument("--beam", type=int, default=1, help="how many chapters/categories the previous step passes on (default 1)")
+    ap.add_argument("--stage1-top", type=int, default=None, metavar="K",
+                    help="use only stage 1's K most likely codes (default: the whole list); the same K at every step")
     ap.add_argument("--expand", default="list", choices=("list", "index"),
                     help="code level: only the listed codes of the chosen categories (list), or every code of them in the index")
     ap.add_argument("--context", default="same", choices=("same", "entity"),
@@ -156,6 +161,8 @@ def main():
         stop(f"{out} already has requests or predictions; use a new --out")
     if args.beam < 1:
         stop("--beam must be 1 or more")
+    if args.stage1_top is not None and args.stage1_top < 1:
+        stop("--stage1-top must be 1 or more")
     if args.synonyms is not None and (args.level != "code" or args.synonyms < 1):
         stop("--synonyms N (1 or more) is for --level code only")
     if args.level != "category" and args.chapter_from != "sum":
@@ -210,6 +217,9 @@ def main():
             stop(f"{upr} was built from other stage-1 predictions")
         if ub.get("index_sha256") != index_sha:
             stop(f"{upr} was built with another index file (sha256 differs); use the same --index for every step")
+        if ub.get("stage1_top") != args.stage1_top:
+            stop(f"{upr} used --stage1-top {ub.get('stage1_top') or 'none (whole list)'}, this step "
+                 f"{args.stage1_top or 'none (whole list)'}; use the same at every step")
         missing = [f"{e}|{s}|original" for s in sources for e in eids if f"{e}|{s}|original" not in upreds]
         if missing:
             stop(f"{upr} lacks {len(missing)} 'ok' original-order {args.model} predictions (first {missing[:3]}); finish it")
@@ -221,26 +231,29 @@ def main():
     # ---- requests --------------------------------------------------------------------------------------------------
     items, stats = [], {s: {"n": 0, "answerable": 0, "s1_level_hit1": 0, "s1_top_group_hit1": 0, "score_hit1": 0,
                             "options": [], "single": 0, "cut": 0, "longest": 0, "gained_by_index": 0,
-                            "gt_not_in_index": 0} for s in sources}
+                            "gt_not_in_index": 0, "ref_code_in_used": 0, "used": []} for s in sources}
     for e in eids:
         for s in sources:
             r1 = orig1[(e, s)]
             p1 = preds1[f"{e}|{s}|original"]
             view = model_view(r1, limit, rankings1) if r1["n_options"] > limit else r1
-            order1 = ranked_keys(view, p1)                      # stage-1 order of the codes the model read
+            full = ranked_keys(view, p1)                        # stage-1 order of the codes the model read
+            order1 = full[:args.stage1_top] if args.stage1_top else full   # the codes the steps use
             probs = p1["probabilities"]
             gt_code = r1["gt_code"]
             gt = group(gt_code) if args.level != "code" else gt_code
             st = stats[s]
             st["n"] += 1
             st["gt_not_in_index"] += gt_code not in chap_of
+            st["ref_code_in_used"] += gt_code in order1
+            st["used"].append(len(order1))
             # stage 1 at this level: its top code's group, and the top group by summed probability (over the whole list)
-            st["s1_top_group_hit1"] += gt is not None and group(order1[0]) == gt
-            whole = by_score(order1, probs, group)
+            st["s1_top_group_hit1"] += gt is not None and group(full[0]) == gt
+            whole = by_score(full, probs, group)
             st["score_hit1"] += bool(whole) and whole[0] == gt
             # the chosen groups of the previous step
             if args.level == "chapter":
-                cands = whole
+                cands = by_score(order1, probs, group)
             else:
                 if up is not None:
                     ur = up["requests"][f"{e}|{s}|original"]
@@ -333,6 +346,8 @@ def main():
                    "stage1_top_code_group_hit1": round(st["s1_top_group_hit1"] / n, 6),
                    "stage1_score_order_hit1_whole_list": round(st["score_hit1"] / n, 6),
                    "options_min_median_max": [min(st["options"]), statistics.median(st["options"]), max(st["options"])],
+                   "stage1_codes_used_min_median_max": [min(st["used"]), statistics.median(st["used"]), max(st["used"])],
+                   "reference_code_in_used_codes": round(st["ref_code_in_used"] / n, 6),
                    "single_option_requests": st["single"], "lists_cut_to_255": st["cut"],
                    "reference_gained_by_index_expansion": st["gained_by_index"],
                    "reference_code_not_in_index": st["gt_not_in_index"]} for s, st in stats.items()}
@@ -341,6 +356,7 @@ def main():
             "stage1_requests_sha256": rsha1, "stage1_predictions_sha256": psha1,
             "previous_step": ({"run": up["run"], "level": up["level"], "predictions_sha256": up["predictions_sha256"]}
                               if up else None if args.level == "chapter" else up_from), "beam": args.beam if args.level != "chapter" else None,
+            "stage1_top": args.stage1_top,
             "expand": args.expand if args.level == "code" else None, "context": args.context, "sources": sources,
             "index": str(Path(args.index).resolve()), "index_sha256": index_sha,
             "requests": len(rows), "summary": summary,
@@ -360,7 +376,11 @@ def main():
            "category": f"categories of the listed codes within {'all chapters' if up_from == 'none' else f'the top {args.beam} chapter(s) by ' + ('stage-1 score' if up_from == 'sum' else 'the chapter run')}",
            "code": f"{'listed codes' if args.expand == 'list' else 'all index codes'} of the top {args.beam} categor{'y' if args.beam == 1 else 'ies'} by "
                    + ("stage-1 score" if up_from == "sum" else "the category run")}[args.level]
-    print(f"{args.level} level, options: {how}; context: {args.context}; stage 1: {NAMES[args.model]} in {s1.name}")
+    print(f"{args.level} level, options: {how}; context: {args.context}; stage 1: {NAMES[args.model]} in {s1.name}"
+          + (f", its top {args.stage1_top} codes" if args.stage1_top else ", the whole list"))
+    if args.stage1_top:
+        print("  reference code among the codes used (stage 1's recall@{}): ".format(args.stage1_top)
+              + ", ".join(f"{s} {summary[s]['reference_code_in_used_codes']:.3f}" for s in sources))
     print(f"  {'source':<16} {'ceiling':>8} {'stage-1 @1':>11} {'top-code grp':>13} {'options min/med/max':>20} {'single':>7}"
           + ("  gained by index" if args.level == "code" else ""))
     for s in sources:

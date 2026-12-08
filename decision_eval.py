@@ -761,6 +761,7 @@ def cmd_report(args):
                      "category": "the categories (first 3 characters) of stage 1's listed codes within the chosen chapter(s)",
                      "code": ("the listed codes" if hier.get("expand") == "list" else "every index code")
                      + " of the chosen categor(ies)"}[hier["level"]]
+                 + (f" (stage 1's list = its {hier['stage1_top']} most likely codes)" if hier.get("stage1_top") else "")
                  + f". Previous step: {prev}" + (f"; beam {hier['beam']}" if hier.get("beam") else "")
                  + f"; context: {hier.get('context')}. hit@k is at the {hier['level']} level over all entities: an entity "
                  "whose reference is not an option (an earlier step chose wrongly, or it was never listed) is a miss. "
