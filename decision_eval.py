@@ -738,34 +738,52 @@ def cmd_report(args):
     if cut.get("synonyms"):
         text += f" + up to {cut['synonyms']} SNOMED synonyms ({cut.get('synonym_pick')})"
     hier = cut if cut.get("made_by") == "hier_build.py" else {}
-    lists = "whole retrieval lists" if tops == {None} else f"the retriever's top {'/'.join(map(str, sorted(t or 0 for t in tops)))}"
+    if hier:   # a hierarchical step: options are chapters, categories or codes chosen from a stage-1 run
+        lists = f"a hierarchical {hier['level']}-level step"
+        text = f"{hier['level']} options" + (f" + up to {cut['synonyms']} SNOMED synonyms ({cut.get('synonym_pick')})"
+                                             if cut.get("synonyms") else "")
+    else:
+        lists = ("whole retrieval lists" if tops == {None}
+                 else f"the retriever's top {'/'.join(map(str, sorted(t or 0 for t in tops)))}")
     if not cut.get("notes_sha256"):
         note_desc = "no notes"
     elif cut.get("note_mode") == "window":
         note_desc = f"note: {cut['note_window']} characters each side of the entity"
     else:
         note_desc = f"note: its first {cut.get('max_note_chars')} characters"
-    md = [f"# Decision models re-ranking {lists} ({note_desc}, {text})" + (" - SMOKE TEST (a small sample; not results)" if args.smoke else ""), "",
-          ("Each request gives the model every code in one source's ranking. " if tops == {None} else
-           f"Each request gives the model the first {'/'.join(map(str, sorted(t or 0 for t in tops)))} codes of one source's ranking "
-           "(a reference code ranked lower is not an option and counts as a miss). ") + "hit@k: the reference code is among the model's k most "
-          "likely codes (ties go to the earlier position); requests whose list lacks the reference code count as misses. "
-          "Retriever columns: the same measure for the source's own ranking on the same requests. MRR: mean of 1/rank (0 if absent). "
-          "Acc, Brier and ECE use only requests whose list holds the reference code. Clef sorts options by code, so its input "
-          "is the same in both orders.", "",
+    if hier:
+        prev = hier.get("previous_step")
+        prev = (prev["run"] + f" ({prev['level']}-level DM run)") if isinstance(prev, dict) else {
+            None: "none (the first step)", "sum": "stage 1's summed probabilities", "none": "none (no chapter filter)"}[prev]
+        intro = (f"**Hierarchical {hier['level']}-level step** (hier_build.py) on stage 1 `{hier['stage1_run']}` "
+                 f"({hier['stage1_model']}). Options: " + {
+                     "chapter": "the chapters of the codes in stage 1's list",
+                     "category": "the categories (first 3 characters) of stage 1's listed codes within the chosen chapter(s)",
+                     "code": ("the listed codes" if hier.get("expand") == "list" else "every index code")
+                     + " of the chosen categor(ies)"}[hier["level"]]
+                 + f". Previous step: {prev}" + (f"; beam {hier['beam']}" if hier.get("beam") else "")
+                 + f"; context: {hier.get('context')}. hit@k is at the {hier['level']} level over all entities: an entity "
+                 "whose reference is not an option (an earlier step chose wrongly, or it was never listed) is a miss. "
+                 "*Retriever* columns: stage 1's summed-probability order of the same options (the baseline). MRR: mean "
+                 "of 1/rank (0 if absent). Acc, Brier and ECE use only requests whose options hold the reference.")
+    generic = (("Each request gives the model every code in one source's ranking. " if tops == {None} else
+                f"Each request gives the model the first {'/'.join(map(str, sorted(t or 0 for t in tops)))} codes of one "
+                "source's ranking (a reference code ranked lower is not an option and counts as a miss). ")
+               + "hit@k: the reference code is among the model's k most likely codes (ties go to the earlier position); "
+               "requests whose list lacks the reference code count as misses. Retriever columns: the same measure for the "
+               "source's own ranking on the same requests. MRR: mean of 1/rank (0 if absent). Acc, Brier and ECE use only "
+               "requests whose list holds the reference code. Clef sorts options by code, so its input is the same in both "
+               "orders.")
+    title = (f"# Decision models: {lists} ({note_desc}, {text})" if hier
+             else f"# Decision models re-ranking {lists} ({note_desc}, {text})")
+    md = [title + (" - SMOKE TEST (a small sample; not results)" if args.smoke else ""), "",
+          intro if hier else generic, "",
           *([clef_line, ""] if clef_on else []),
-          *([f"**Hierarchical step ({hier['level']} level, hier_build.py):** options are "
-             + {"chapter": "the chapters of stage 1's list", "category": "the categories (first 3 characters) of the chosen "
-                "chapter(s)", "code": "the codes of the chosen categor(ies)"}[hier["level"]]
-             + f"; previous step: {hier['previous_step'] if isinstance(hier['previous_step'], str) else hier['previous_step']['run']}. "
-             f"Hit@k is at the {hier['level']} level, over all entities (a reference that is not an option is a miss). The "
-             f"*Retriever* columns are stage 1's score order of the same options (stage 1: `{hier['stage1_run']}`).", ""]
-            if hier else []),
           *([f"**Stage 2:** the lists are stage-1 {NAMES.get(origin['stage1_model'], origin['stage1_model'])}'s order "
              f"(from `{origin['stage1_run']}`) for {', '.join(origin['sources_reordered'])}, so the *Retriever* columns "
              f"of these sources are stage 1's hit@k, the baseline to beat. Other sources keep the retriever's order.", ""]
             if origin else []),
-          *([f"**Lists cut to {cut['max_options_read']} codes:** {cut['lists_cut_to_max']} source lists held more (up to "
+          *([f"**Lists cut to {cut['max_options_read']} codes:** {cut['lists_cut_to_max']} {'requests' if hier else 'source lists'} held more (up to "
              f"{cut['longest_list_in_src']}); only their first {cut['max_options_read']} codes are options, so a reference "
              "code ranked lower is a miss for the models and the retriever alike.", ""] if cut.get("lists_cut_to_max") else []),
           *([f"**{NAMES[m]} reads at most {n} options.** From each longer list it gets the retriever's first {n} codes "

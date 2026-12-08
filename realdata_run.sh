@@ -63,7 +63,7 @@ while [ $# -gt 0 ]; do
         --report-only) REPORT_ONLY=1; shift ;;
         --smoke-only) SMOKE_ONLY=1; FOREGROUND=1; shift ;;
         --smoke-n) SMOKE_N="${2:?--smoke-n needs a number}"; shift 2 ;;
-        -h|--help) sed -n '2,38p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,37p' "$0"; exit 0 ;;
         *) echo "unknown option: $1 (see --help)"; exit 2 ;;
     esac
 done
@@ -181,6 +181,13 @@ if [ "${REALDATA_STAGE:-1}" = 1 ]; then
         [ -f "$RUN/requests.jsonl" ] || stop "--prebuilt: $RUN has no requests.jsonl (make it with hier_build.py --out $RUN)"
         "$PY" -c "import json,sys; m=json.load(open(sys.argv[1])); sys.exit(0 if m.get('made_by')=='hier_build.py' else 1)" \
             "$RUN/build_meta.json" 2>/dev/null || stop "--prebuilt: $RUN/build_meta.json is not from hier_build.py"
+        # a step can hold single-option requests; only Drex is known to take one option (MedDecider needs 2 or more)
+        single="$("$PY" -c "import json,sys; print(sum(json.loads(l)['n_options'] < 2 for l in open(sys.argv[1])))" "$RUN/requests.jsonl")"
+        if [ "$single" -gt 0 ]; then
+            for m in $RUN_MODELS; do
+                [ "$m" = DREX ] || stop "--prebuilt: $single requests in $RUN have a single option, which $m may not take; use --models DREX"
+            done
+        fi
         say "Build: using the prebuilt requests in $RUN (hier_build.py)"
     elif [ "$REPORT_ONLY" = 0 ]; then
         placeholder "$DATA" && stop "DATA is not set in $CONF"

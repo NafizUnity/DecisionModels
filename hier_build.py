@@ -139,6 +139,8 @@ def main():
     b1, reqs1, preds1, rsha1, psha1 = load_run(s1, args.model)
     if b1.get("made_by") == "hier_build.py":
         stop(f"{s1} is a hierarchical step; --stage1 must be a normal (whole-list) DM run")
+    if b1.get("top") is not None:
+        stop(f"{s1} was built with --top {b1['top']}; --stage1 must be a whole-list run (its groups come from the list)")
     orig1 = {(r["entity_id"], r["source"]): r for r in reqs1.values() if r["order"] == "original"}
     eids = sorted({e for e, _ in orig1}, key=lambda x: (len(x), x))
     limit = lh_core.MODELS_INFO[args.model]["max_options"]
@@ -178,6 +180,7 @@ def main():
             cat_codes.setdefault(k3, []).append(code)
     if not chap_of:
         stop(f"{args.index} has no records with hierarchy.chapter.code and hierarchy.cat3.code")
+    index_sha = sha(args.index)
     desc = load_descriptions(args.index) if args.level == "code" else None
     group = {"chapter": chap_of.get, "category": cat_of.get, "code": lambda c: c}[args.level]
 
@@ -192,20 +195,20 @@ def main():
             stop(f"{upr} is not a {up_level}-level run of hier_build.py")
         if ub.get("stage1_predictions_sha256") != psha1:
             stop(f"{upr} was built from other stage-1 predictions")
+        if ub.get("index_sha256") != index_sha:
+            stop(f"{upr} was built with another index file (sha256 differs); use the same --index for every step")
         missing = [f"{e}|{s}|original" for s in sources for e in eids if f"{e}|{s}|original" not in upreds]
         if missing:
             stop(f"{upr} lacks {len(missing)} 'ok' original-order {args.model} predictions (first {missing[:3]}); finish it")
-        up = {"run": str(upr), "level": up_level, "predictions_sha256": upsha, "requests": ureqs, "preds": upreds}
+        up = {"run": str(upr), "level": up_level, "predictions_sha256": upsha, "requests": ureqs, "preds": upreds,
+              "rankings": retriever_rankings(ureqs.values())}
     elif up_from == "none" and args.level != "category":
         stop("--category-from none is not allowed (a code step needs chosen categories)")
 
     # ---- requests --------------------------------------------------------------------------------------------------
-    rows, stats = [], {s: {"n": 0, "answerable": 0, "s1_level_hit1": 0, "s1_top_group_hit1": 0, "score_hit1": 0,
-                           "options": [], "single": 0, "cut": 0, "gained_by_index": 0, "gt_not_in_index": 0}
-                       for s in sources}
-    syn = None
-    if args.synonyms is not None:
-        syn = load_synonyms(args.index, desc)[0]
+    items, stats = [], {s: {"n": 0, "answerable": 0, "s1_level_hit1": 0, "s1_top_group_hit1": 0, "score_hit1": 0,
+                            "options": [], "single": 0, "cut": 0, "longest": 0, "gained_by_index": 0,
+                            "gt_not_in_index": 0} for s in sources}
     for e in eids:
         for s in sources:
             r1 = orig1[(e, s)]
@@ -228,6 +231,7 @@ def main():
             else:
                 if up is not None:
                     ur = up["requests"][f"{e}|{s}|original"]
+                    ur = model_view(ur, limit, up["rankings"]) if ur["n_options"] > limit else ur   # as the model read it
                     chosen = ranked_keys(ur, up["preds"][f"{e}|{s}|original"])[:args.beam]
                 elif up_from == "none":
                     chosen = None
@@ -246,10 +250,12 @@ def main():
                         for k3 in chosen:
                             extra += sorted(c for c in cat_codes.get(k3, []) if c not in seen)
                     cands = listed + extra
-                    st["gained_by_index"] += gt_code in extra
+            st["longest"] = max(st["longest"], len(cands))
             if len(cands) > MAX_OPTIONS:
                 cands = cands[:MAX_OPTIONS]
                 st["cut"] += 1
+            if args.level == "code":   # counted after the cut: a reference past position 255 is not an option
+                st["gained_by_index"] += gt_code in extra and gt_code in cands
             if not cands:
                 stop(f"{e} {s}: no options left at the {args.level} level; report it as a bug")
             st["single"] += len(cands) == 1
@@ -257,35 +263,49 @@ def main():
             ans = gt in cands
             st["answerable"] += ans
             st["s1_level_hit1"] += ans and cands[0] == gt
-            if args.level == "code":
-                text = {}
-                # the entity's words for --synonym-pick match: the entity text alone (a no-note context is just that)
-                words = content_words(r1.get("entity_state") or r1["record"]["state"]) if syn is not None else set()
-                for c in cands:
-                    if c not in desc:
-                        stop(f"{c} has no description in {args.index}")
-                    text[c] = desc[c] if syn is None else option_with_synonyms(
-                        desc[c], pick_synonyms(syn.get(c, []), args.synonyms, args.synonym_pick, words))
-            else:
-                text = {g: (chap_text if args.level == "chapter" else cat_text)[g] for g in cands}
-            with_note = r1["record"]["questions"][lh_core.QUESTION_ID]["instructions"] == QUESTION_NOTE
-            if args.context == "entity":
-                state, with_note = r1.get("entity_state", r1["record"]["state"]), False
-            else:
-                state = r1["record"]["state"]
-            rank = cands.index(gt) + 1 if ans else None
-            link = {k: r1[k] for k in ("note_id", "start", "end", "entity_state") if k in r1}
-            for order in ORDERS:
-                keys = order_for(cands, order, f"{e}|{s}", f"hier-{args.level}")
-                rows.append({"request_id": f"{e}|{s}|{order}", "entity_id": e, **link, "source": s, "order": order,
-                             "n_options": len(keys), "gt_code": gt if gt is not None else f"?{gt_code}",
-                             "ground_truth_codes": list(r1["ground_truth_codes"]), "answerable": ans,
-                             "gt_letter": gt if ans else None, "gt_position": keys.index(gt) + 1 if ans else None,
-                             "retriever_rank": rank, "rank1_correct": rank == 1, "codes": keys,
-                             "option_text": f"hier_{args.level}", "top": None, "level": args.level,
-                             "record": {"state": state, "questions": {lh_core.QUESTION_ID: {
-                                 "type": "choice", "instructions": question(args.level, with_note),
-                                 "criteria": {k: text[k] for k in keys}}}}})
+            items.append((e, s, r1, cands, gt, gt_code, ans))
+
+    # ---- option text (code level: descriptions, and synonyms for the option codes only) -------------------------------
+    syn, words = None, {}
+    if args.level == "code":
+        needed = {c for it in items for c in it[3]}
+        lacking = sorted(needed - set(desc))
+        if lacking:
+            stop(f"{len(lacking)} option codes have no description in {args.index} (first {lacking[:5]})")
+        if args.synonyms is not None:
+            syn = load_synonyms(args.index, {c: desc[c] for c in needed})[0]
+            if args.synonym_pick == "match":   # the build's words: entity_text + query_text from the stage-1 input file
+                src = Path(b1.get("src") or "")
+                if not src.is_file() or sha(src) != b1.get("src_sha256"):
+                    stop(f"--synonym-pick match reads the entity text from {src}, which is missing or changed since stage 1")
+                words = {str(d["entity_id"]): content_words(f"{d['entity_text']} {d.get('query_text') or ''}")
+                         for d in json.load(open(src, encoding="utf8"))}
+    rows = []
+    for e, s, r1, cands, gt, gt_code, ans in items:
+        if args.level == "code":
+            text = {c: desc[c] if syn is None else option_with_synonyms(
+                desc[c], pick_synonyms(syn.get(c, []), args.synonyms, args.synonym_pick, words.get(e, set())))
+                for c in cands}
+        else:
+            text = {g: (chap_text if args.level == "chapter" else cat_text)[g] for g in cands}
+        with_note = r1["record"]["questions"][lh_core.QUESTION_ID]["instructions"] == QUESTION_NOTE
+        if args.context == "entity":
+            state, with_note = r1.get("entity_state", r1["record"]["state"]), False
+        else:
+            state = r1["record"]["state"]
+        rank = cands.index(gt) + 1 if ans else None
+        link = {k: r1[k] for k in ("note_id", "start", "end", "entity_state") if k in r1}
+        for order in ORDERS:
+            keys = order_for(cands, order, f"{e}|{s}", f"hier-{args.level}")
+            rows.append({"request_id": f"{e}|{s}|{order}", "entity_id": e, **link, "source": s, "order": order,
+                         "n_options": len(keys), "gt_code": gt if gt is not None else f"?{gt_code}",
+                         "ground_truth_codes": list(r1["ground_truth_codes"]), "answerable": ans,
+                         "gt_letter": gt if ans else None, "gt_position": keys.index(gt) + 1 if ans else None,
+                         "retriever_rank": rank, "rank1_correct": rank == 1, "codes": keys,
+                         "option_text": f"hier_{args.level}", "top": None, "level": args.level,
+                         "record": {"state": state, "questions": {lh_core.QUESTION_ID: {
+                             "type": "choice", "instructions": question(args.level, with_note),
+                             "criteria": {k: text[k] for k in keys}}}}})
 
     # ---- write -----------------------------------------------------------------------------------------------------
     out.mkdir(parents=True, exist_ok=True)
@@ -307,14 +327,15 @@ def main():
             "level": args.level, "stage1_run": str(s1), "stage1_model": args.model,
             "stage1_requests_sha256": rsha1, "stage1_predictions_sha256": psha1,
             "previous_step": ({"run": up["run"], "level": up["level"], "predictions_sha256": up["predictions_sha256"]}
-                              if up else up_from), "beam": args.beam if args.level != "chapter" else None,
+                              if up else None if args.level == "chapter" else up_from), "beam": args.beam if args.level != "chapter" else None,
             "expand": args.expand if args.level == "code" else None, "context": args.context, "sources": sources,
-            "index": str(Path(args.index).resolve()), "index_sha256": sha(args.index),
+            "index": str(Path(args.index).resolve()), "index_sha256": index_sha,
             "requests": len(rows), "summary": summary,
             # the keys decision_eval.py report reads
             "src": b1.get("src"), "src_sha256": b1.get("src_sha256"), "top": None,
-            "option_text": f"hier_{args.level}", "max_options_read": MAX_OPTIONS, "lists_cut_to_max": 0,
-            "longest_list_in_src": None, "question": question(args.level, False),
+            "option_text": f"hier_{args.level}", "max_options_read": MAX_OPTIONS,
+            "lists_cut_to_max": sum(st["cut"] for st in stats.values()),
+            "longest_list_in_src": max(st["longest"] for st in stats.values()), "question": question(args.level, False),
             "notes_sha256": b1.get("notes_sha256") if args.context == "same" else None,
             "note_mode": b1.get("note_mode") if args.context == "same" else None,
             "max_note_chars": b1.get("max_note_chars") if args.context == "same" else None,
