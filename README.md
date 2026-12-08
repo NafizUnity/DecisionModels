@@ -291,6 +291,9 @@ write a new folder of md and csv (ids, codes and numbers only).
 `cihi_coverage.py --dm-run <stage-1 run> --english <English.json>` (read-only) counts how many stage-1 errors a CIHI
 coding-standards direction (English sheet, ICD-10-CA rows) covers at code, sub-category or category level, for the
 reference or the picked code, and how many could be told apart by those directions (codes and counts only).
+`cihi_rules.py --english <English.json> --index $INDEX --out-dir <dir>` extracts the code-choice sentences of those
+directions (drops sequencing, MRDx, diagnosis typing, CCI, optional codes, physician queries and non-choices),
+repairs dashes lost in the export, and writes one jsonl line per index code with its rules, plus a review md.
 
     python3 dm_compare.py --base $RUN1 --other $RUN1:MEDDECIDER31 --other $RESULTS_DIR/hB_sib2:DREX
 
