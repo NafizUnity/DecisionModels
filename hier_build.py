@@ -106,9 +106,16 @@ def index_hierarchy(path):
             chap_of[code], cat_of[code] = ck, k3
             label = " ".join(str(ch.get("label") or "").split())
             body = " ".join(str(ch.get("long_description") or ch.get("short_description") or "").split())
-            chap_text.setdefault(ck, f"{label}: {body}" if label and body and label not in body else (body or label or ck))
-            cat_text.setdefault(k3, " ".join(str(c3.get("long_description") or c3.get("short_description") or k3).split()))
+            if body or label:   # the first record that has a text (not merely the first record) sets it
+                chap_text.setdefault(ck, f"{label}: {body}" if label and body and label not in body else (body or label))
+            c3t = " ".join(str(c3.get("long_description") or c3.get("short_description") or "").split())
+            if c3t:
+                cat_text.setdefault(k3, c3t)
             cat_codes.setdefault(k3, []).append(code)
+    for ck in set(chap_of.values()) - set(chap_text):   # no record has a text: the key itself (counted by the build)
+        chap_text[ck] = ck
+    for k3 in set(cat_of.values()) - set(cat_text):
+        cat_text[k3] = k3
     return chap_of, cat_of, chap_text, cat_text, cat_codes
 
 
@@ -293,6 +300,11 @@ def main():
 
     # ---- option text (code level: descriptions, and synonyms for the option codes only) -------------------------------
     syn, words = None, {}
+    if args.level != "code":   # a chapter / category with no text in the index would be shown as its bare key
+        names = chap_text if args.level == "chapter" else cat_text
+        bare = sorted({g for it in items for g in it[3] if names[g] == g})
+        if bare:
+            stop(f"{len(bare)} {args.level} options have no description in {args.index} (first {bare[:5]})")
     if args.level == "code":
         needed = {c for it in items for c in it[3]}
         lacking = sorted(needed - set(desc))
