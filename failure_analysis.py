@@ -321,6 +321,14 @@ def describe_thresholds(ts):
     return "; ".join(parts)
 
 
+def note_folds(note_of, folds, seed):
+    """entity -> fold: whole notes are shuffled (seeded) and dealt round-robin, so no note is in two folds."""
+    notes_sorted = sorted(set(note_of.values()), key=str)
+    random.Random(seed).shuffle(notes_sorted)
+    fold_note = {nid: i % folds for i, nid in enumerate(notes_sorted)}
+    return {e: fold_note[nid] for e, nid in note_of.items()}
+
+
 def gate_cv(ents, conf, dm_right, llm_right, fold_of, folds):
     """Cross-validated gate: per fold, the threshold chosen on the other folds. Returns per-entity right/override
     and the thresholds."""
@@ -743,10 +751,7 @@ def main():
               "the threshold on all entities and is an optimistic upper bound. *Either right* = the DM or the LLM "
               "is right (the most any choice between them can reach). p = exact McNemar test of the gate against "
               "the DM alone.\n")
-    notes_sorted = sorted(set(note_of.values()), key=str)
-    random.Random(args.seed).shuffle(notes_sorted)
-    fold_note = {nid: i % args.folds for i, nid in enumerate(notes_sorted)}
-    fold_of = {e: fold_note[note_of[e]] for e in ents}
+    fold_of = note_folds({e: note_of[e] for e in ents}, args.folds, args.seed)
     rows = []
     for d in dms:
         for lst in (d, RETRIEVER):

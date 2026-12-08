@@ -277,6 +277,17 @@ whose reference is still an option), stage 1's @1 on those options and the level
     python3 hier_build.py --stage1 $RUN1 --index $INDEX --level chapter --out $RESULTS_DIR/h_chapter
     bash realdata_run.sh --prebuilt --name $RESULTS_DIR/h_chapter --models DREX --orders original --ks "1,3,5,10,20"
 
+`hier_report.py --steps <chapter run> <category run> <code run>` (or a single step) gives, per source, every step's
+accuracy at each level its pick implies (a category pick implies a chapter, a code pick a category and a chapter), the
+step's ceiling and its accuracy where the reference was reachable, next to stage 1's top code and summed-probability
+groups. `dm_compare.py --base <run> --other <run>:<MODEL> ...` compares code-level DM runs of the same entities with a
+base run, entity by entity (fixed, broke, McNemar p, either right), and two combinations: a probability mean (w = 0.5,
+and w chosen on other folds) and a confidence gate (threshold chosen on other folds); folds group whole notes. Both
+write a new folder of md and csv (ids, codes and numbers only).
+
+    python3 hier_report.py --steps $RESULTS_DIR/hA_chapter $RESULTS_DIR/hA_category $RESULTS_DIR/hA_code
+    python3 dm_compare.py --base $RUN1 --other $RUN1:MEDDECIDER31 --other $RESULTS_DIR/hB_sib2:DREX
+
     python3 stage2_rankings.py --dm-run $RESULTS_DIR/drex_med_desc_notewin500
     bash realdata_run.sh --data $RESULTS_DIR/drex_med_desc_notewin500/stage2_rankings_DREX.json --name drex2_top20_desc \
         --desc --top 20 --orders original --models DREX --sources "rrf_csv+fsn rrf_fsn+syn rrf_csv+fsn+syn" --ks "1,3,5,10,20"

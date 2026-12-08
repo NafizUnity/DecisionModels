@@ -59,25 +59,54 @@ def question(level, with_note):
     return q.replace("ICD-10-CA code", WORD[level])
 
 
+def load_preds(run, model, req_sha):
+    """A model's full-run 'ok' predictions in a run folder, checked against its requests.jsonl: (by id, sha)."""
+    pred = run / f"predictions_{model}.jsonl"
+    pmeta = pred.with_name(pred.name + ".meta.json")
+    if not pred.is_file() or not pmeta.is_file():
+        stop(f"{pred.name} (or its .meta.json) not found in {run}: run {model} there first")
+    meta = json.loads(pmeta.read_text())
+    if meta.get("requests_sha256") != req_sha:
+        stop(f"{run}/{pred.name} was not made from that folder's requests.jsonl")
+    if meta.get("stride", 1) != 1:
+        stop(f"{run}/{pred.name} is a smoke-test sample (stride {meta['stride']}); use a full run")
+    return {p["request_id"]: p for p in lh_core.read_jsonl_readonly(pred)[0] if p.get("status") == "ok"}, sha(pred)
+
+
 def load_run(run, model):
     """A finished DM run: (build_meta, requests by id, 'ok' predictions by id, requests sha, predictions sha)."""
     bm, rq = run / "build_meta.json", run / "requests.jsonl"
     for p in (bm, rq):
         if not p.is_file():
             stop(f"{p} not found (is {run} a DM run folder?)")
-    pred = run / f"predictions_{model}.jsonl"
-    pmeta = pred.with_name(pred.name + ".meta.json")
-    if not pred.is_file() or not pmeta.is_file():
-        stop(f"{pred.name} (or its .meta.json) not found in {run}: run {model} there first")
     req_sha = sha(rq)
-    meta = json.loads(pmeta.read_text())
-    if meta.get("requests_sha256") != req_sha:
-        stop(f"{run}/{pred.name} was not made from that folder's requests.jsonl")
-    if meta.get("stride", 1) != 1:
-        stop(f"{run}/{pred.name} is a smoke-test sample (stride {meta['stride']}); use a full run")
+    preds, pred_sha = load_preds(run, model, req_sha)
     reqs = {r["request_id"]: r for r in map(json.loads, open(rq, encoding="utf8"))}
-    preds = {p["request_id"]: p for p in lh_core.read_jsonl_readonly(pred)[0] if p.get("status") == "ok"}
-    return json.loads(bm.read_text()), reqs, preds, req_sha, sha(pred)
+    return json.loads(bm.read_text()), reqs, preds, req_sha, pred_sha
+
+
+def index_hierarchy(path):
+    """The index's hierarchy, keyed as the steps key their options: (chapter of code, category of code, chapter text,
+    category text, codes of each category in file order). Chapter key = hierarchy.chapter.code with spaces as '_';
+    category key = hierarchy.cat3.code without dots. Records without both are skipped."""
+    chap_of, cat_of, chap_text, cat_text, cat_codes = {}, {}, {}, {}, {}
+    with open(path, encoding="utf8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            code, h = rec.get("code"), rec.get("hierarchy") or {}
+            ch, c3 = h.get("chapter") or {}, h.get("cat3") or {}
+            if not code or not ch.get("code") or not c3.get("code"):
+                continue
+            ck, k3 = "_".join(str(ch["code"]).split()), plain(c3["code"])
+            chap_of[code], cat_of[code] = ck, k3
+            label = " ".join(str(ch.get("label") or "").split())
+            body = " ".join(str(ch.get("long_description") or ch.get("short_description") or "").split())
+            chap_text.setdefault(ck, f"{label}: {body}" if label and body and label not in body else (body or label or ck))
+            cat_text.setdefault(k3, " ".join(str(c3.get("long_description") or c3.get("short_description") or k3).split()))
+            cat_codes.setdefault(k3, []).append(code)
+    return chap_of, cat_of, chap_text, cat_text, cat_codes
 
 
 def ranked_keys(r, p):
@@ -161,23 +190,7 @@ def main():
         stop(f"stage 1 has no {args.model} predictions")
 
     # ---- the index: hierarchy, descriptions ---------------------------------------------------------------------
-    chap_of, cat_of, chap_text, cat_text, cat_codes = {}, {}, {}, {}, {}
-    with open(args.index, encoding="utf8") as fh:
-        for line in fh:
-            if not line.strip():
-                continue
-            rec = json.loads(line)
-            code, h = rec.get("code"), rec.get("hierarchy") or {}
-            ch, c3 = h.get("chapter") or {}, h.get("cat3") or {}
-            if not code or not ch.get("code") or not c3.get("code"):
-                continue
-            ck, k3 = "_".join(str(ch["code"]).split()), plain(c3["code"])
-            chap_of[code], cat_of[code] = ck, k3
-            label = " ".join(str(ch.get("label") or "").split())
-            body = " ".join(str(ch.get("long_description") or ch.get("short_description") or "").split())
-            chap_text.setdefault(ck, f"{label}: {body}" if label and body and label not in body else (body or label or ck))
-            cat_text.setdefault(k3, " ".join(str(c3.get("long_description") or c3.get("short_description") or k3).split()))
-            cat_codes.setdefault(k3, []).append(code)
+    chap_of, cat_of, chap_text, cat_text, cat_codes = index_hierarchy(args.index)
     if not chap_of:
         stop(f"{args.index} has no records with hierarchy.chapter.code and hierarchy.cat3.code")
     index_sha = sha(args.index)
