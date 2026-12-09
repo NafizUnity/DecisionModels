@@ -38,6 +38,9 @@ cuts moved to whitespace, shown as "..."), in the original prompt's note section
 (note_excerpt) and keeps its real note_id; the configs' max_note_chars is set to the longest excerpt, so the picker's
 note cut never shortens one. When the DM run was built with the same --note-window and notes file, every excerpt is
 checked against the DM's own context (it stops on any difference); otherwise the build says that no check was possible.
+Descriptions come from the index file named in the DM build_meta.json. When that file has changed since the DM build
+(sha256 differs), the build goes on only if every code the DM showed has the same description in it now (checked against
+the option texts in requests.jsonl; DM runs with descriptions alone, not synonyms); it records both sha256 values.
 Output folders hold entity text and notes: keep them on the server, like the DM run folders. Standard library only.
 """
 import argparse
@@ -197,11 +200,30 @@ def main():
         sys.exit("STOPPED: that DM run was built without descriptions (bare codes); the picker needs code descriptions. "
                  "Use a DM run built with realdata_run.sh --desc")
     desc_path = Path(build["descriptions"])
-    if not desc_path.is_file() or sha256(desc_path) != build["descriptions_sha256"]:
-        sys.exit(f"STOPPED: {desc_path} is missing or has changed since the DM build (sha256 differs)")
+    if not desc_path.is_file():
+        sys.exit(f"STOPPED: {desc_path} (the descriptions of the DM build) is missing")
     desc = load_descriptions(desc_path)
     reqs = [json.loads(line) for line in open(req_path, encoding="utf8")]
     requests_sha = sha256(req_path)
+    desc_sha_now, desc_check = sha256(desc_path), None
+    if desc_sha_now != build["descriptions_sha256"]:
+        # the index file was rewritten since the DM build: go on only if every option the DM showed has the same
+        # description in it now (then the LLM sees exactly what the DM saw)
+        if build.get("option_text") != "long_description":
+            sys.exit(f"STOPPED: {desc_path} has changed since the DM build (sha256 differs), and the DM's options were "
+                     f"'{build.get('option_text')}', not the descriptions alone, so they cannot be compared with it")
+        shown_text = {}
+        for r in reqs:
+            for c, t in r["record"]["questions"][lh_core.QUESTION_ID]["criteria"].items():
+                if shown_text.setdefault(c, t) != t:
+                    sys.exit(f"STOPPED: code {c} has two different option texts in {req_path}; report it as a bug")
+        changed = sorted(c for c, t in shown_text.items() if desc.get(c) != t)
+        if changed:
+            sys.exit(f"STOPPED: {desc_path} has changed since the DM build (sha256 differs) and {len(changed)} of "
+                     f"{len(shown_text)} codes the DM showed have another description now or none (first: {changed[:10]}). "
+                     "Restore the file the DM run was built with, or rebuild the DM run")
+        desc_check = (f"{desc_path.name} changed since the DM build (sha256 {build['descriptions_sha256'][:12]} -> "
+                      f"{desc_sha_now[:12]}); all {len(shown_text)} descriptions the DM showed are identical in it")
     preds, pred_sha = {}, {}
     for dm in (d for d in dms if d != RETRIEVER):
         path = dm_run / f"predictions_{dm}.jsonl"
@@ -296,6 +318,8 @@ def main():
         settings.update(notes=str(Path(args.notes).resolve()), notes_sha256=sha256(args.notes), note_link_from=link_from)
     if args.note == "window":   # likewise
         settings["note_window"] = args.note_window
+    if desc_check:   # likewise: only when the index file changed after the DM build (its descriptions checked above)
+        settings["descriptions_sha256_now"] = desc_sha_now
     meta_path = out / "build_meta.json"
     if meta_path.exists():
         old = json.loads(meta_path.read_text())
@@ -421,6 +445,7 @@ def main():
     (out / "truth.jsonl").write_text("".join(json.dumps(t) + "\n" for t in truth), encoding="utf8")
     lh_core.write_json_atomic(meta_path, {"settings": settings, "counts": counts, "longest_dm_list": longest,
                                           **({"dm_window_parity": parity} if parity else {}),
+                                          **({"descriptions_check": desc_check} if desc_check else {}),
                                           "built": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
 
     print(f"built {out} ({args.format} format, note: {args.note}, " + (
@@ -429,6 +454,8 @@ def main():
     print("  entity text: " + ("the DM's input, entity_text (expanded: query_text) when they differ" if
           args.entity_text == "expanded" else f"the mention alone (entity_text); {n_expanded} of {len(keep)} entities "
           "lose an expansion") + f"; max_new_tokens {args.max_new_tokens}")
+    if desc_check:
+        print(f"  NOTE: {desc_check}")
     print(f"  {'source':<16} {'DM':<13} {'entities':>8} {'no DM result':>12}  K built (N/A)       short lists (< K)")
     for c in counts:
         print(f"  {c['source']:<16} {c['dm']:<13} {c['entities']:>8} {c['skipped_no_dm_result']:>12}  "
