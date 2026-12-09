@@ -201,12 +201,26 @@ def main():
                 part = part[m.end():].strip()
                 if not part:
                     continue
-                reason = noise(part)
-                if reason:
-                    dropped[reason].setdefault(re.sub(r"^- ", "", part), []).append(row)
-                else:
-                    keep.append(part)
+                # a lead-in with bullets: check the lead-in and each bullet on its own; a noisy bullet goes, the rest stays
+                segs = re.split(r" (?=- )", part)
+                lead_reason = noise(segs[0])
+                if lead_reason or len(segs) == 1:
+                    if lead_reason:
+                        dropped[lead_reason].setdefault(re.sub(r"^- ", "", part), []).append(row)
+                    else:
+                        keep.append(part)
+                    continue
+                good = [segs[0]]
+                for s in segs[1:]:
+                    r = noise(s)
+                    if r:
+                        dropped[r].setdefault(re.sub(r"^- ", "", s), []).append(row)
+                    else:
+                        good.append(s)
+                if len(good) > 1:
+                    keep.append(" ".join(good))
             u = re.sub(r"^- ", "", " ".join(keep))
+            u = re.sub(r"\s*[;,]\s*(and/or|and|or)?\s*$", "", u)   # a dangling "; and" after a dropped bullet
             if not u:
                 continue
             if not chooses(u):
