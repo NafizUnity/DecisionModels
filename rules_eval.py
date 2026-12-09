@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""A run with coding rules (decision_eval.py build --rules) against the same build without them. Read-only.
+
+  python3 rules_eval.py parity --base BASE_RUN --rules-run RULES_RUN [--show 3]
+  python3 rules_eval.py flips  --base BASE_RUN --rules-run RULES_RUN [--model DREX] [--sources "A"] [--examples 15]
+
+parity (before any GPU run): every request of RULES_RUN must equal BASE_RUN's request of the same id in every field;
+the context may differ only by the rules block added at its end, and that block must be exactly the one rebuilt now from
+the rules file recorded in RULES_RUN/build_meta.json (its sha256 is checked). Prints counts; --show N prints N blocks
+alone (CIHI text and codes, no note text).
+
+flips (after the run): stage 1's top code with and without the rules, per request ('original' order): fixed (wrong ->
+right), broken (right -> wrong), net, and an exact McNemar p over the fixed/broken counts. Split by what the block held,
+with BASE's pick as the reference point:
+  no block               the request is unchanged (any flip is run-to-run noise)
+  ref + pick covered     the block has a rule on the reference code and one on BASE's pick
+  ref covered only       a rule on the reference code, none on BASE's pick
+  pick covered only      a rule on BASE's pick, none on the reference code
+  other codes only       rules only on other listed codes (the risky group for right picks)
+Then the rules behind the flips (a rule counts for a flip when it covers the reference, BASE's pick or the new pick) and
+the most frequent code pairs. Codes, counts and rule texts only. Standard library only.
+"""
+import argparse
+import collections
+import json
+import math
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import lh_core  # noqa: E402
+from decision_eval import RULES_HEADER, SOURCES, load_rules, plain, rules_block, sha  # noqa: E402
+from hier_build import load_run, ranked_keys, stop  # noqa: E402
+from run_decision_model import model_view, parse_sources, retriever_rankings  # noqa: E402
+
+GROUPS = ("no block", "ref + pick covered", "ref covered only", "pick covered only", "other codes only")
+
+
+def read_requests(run):
+    p = Path(run) / "requests.jsonl"
+    if not p.is_file():
+        stop(f"{p} not found")
+    return {r["request_id"]: r for r in map(json.loads, open(p, encoding="utf8"))}
+
+
+def rules_of_run(run, override=None):
+    meta = json.loads((Path(run) / "build_meta.json").read_text())
+    if not meta.get("rules"):
+        stop(f"{run} was not built with --rules")
+    path = override or meta["rules"]
+    if not Path(path).is_file():
+        stop(f"the rules file {path} is not found (give --rules)")
+    if sha(path) != meta["rules_sha256"]:
+        stop(f"{path} differs from the rules file {run} was built with (sha256 in build_meta.json)")
+    rules_of, text, _ = load_rules(path, meta["rules_keep_dated"])
+    return meta, rules_of, text
+
+
+def cmd_parity(args):
+    meta, rules_of, text = rules_of_run(args.rules_run, args.rules)
+    base, new = read_requests(args.base), read_requests(args.rules_run)
+    missing = sorted(set(new) - set(base))
+    if missing:
+        stop(f"{len(missing)} request(s) of the rules run are not in the base run (first: {missing[:3]})")
+    rankings = retriever_rankings(new.values())
+    c, bad, shown = collections.Counter(), [], 0
+    for i, r in new.items():
+        b = base[i]
+        st_new, st_base = r["record"]["state"], b["record"]["state"]
+        rest = lambda x: {**x, "record": {**x["record"], "state": None}}  # noqa: E731
+        if rest(r) != rest(b):
+            c["other field differs"] += 1
+            bad.append(i)
+            continue
+        blk, k = rules_block(rankings[(r["entity_id"], r["source"])][:meta["rules_top"]], rules_of, text)
+        if st_new == st_base:
+            c["no block, identical" if not k else "block expected, none found"] += 1
+            if k:
+                bad.append(i)
+        elif k and st_new == st_base + blk:
+            c["base context + expected block"] += 1
+            if shown < args.show and r["order"] == "original":
+                shown += 1
+                print(f"--- {r['source']} (block {len(blk)} characters, {k} rules)\n{blk.strip()}\n")
+        else:
+            c["context differs otherwise"] += 1
+            bad.append(i)
+    print(f"parity: {len(new)} requests of {Path(args.rules_run).name} vs {Path(args.base).name} "
+          f"(rules: {meta['rules_distinct']} distinct, first {meta['rules_top']} codes)")
+    for k_, v in c.most_common():
+        print(f"  {k_:<32} {v}")
+    print("PASS" if not bad else f"FAIL: {len(bad)} request(s), first: {bad[:5]}")
+    sys.exit(1 if bad else 0)
+
+
+def mcnemar(b, c):
+    n = b + c
+    if n == 0:
+        return 1.0
+    k = min(b, c)
+    return min(1.0, 2 * sum(math.comb(n, i) for i in range(k + 1)) / 2 ** n)
+
+
+def cmd_flips(args):
+    meta, rules_of, text = rules_of_run(args.rules_run, args.rules)
+    bm, breqs, bpreds, _, _ = load_run(Path(args.base).resolve(), args.model)
+    nm, nreqs, npreds, _, _ = load_run(Path(args.rules_run).resolve(), args.model)
+    limit = lh_core.MODELS_INFO[args.model]["max_options"]
+    rank_b, rank_n = retriever_rankings(breqs.values()), retriever_rankings(nreqs.values())
+    have = sorted({nreqs[i]["source"] for i in npreds})
+    sources = [s for s in SOURCES if s in have and (not args.sources or s in args.sources)]
+    if not sources:
+        stop(f"no predictions of {args.model} in {args.rules_run} for the asked sources")
+    top1 = lambda r, p, rk: ranked_keys(model_view(r, limit, rk) if r["n_options"] > limit else r, p)[0]  # noqa: E731
+    rule_fx, rule_br = collections.Counter(), collections.Counter()
+    pair_fx, pair_br = collections.Counter(), collections.Counter()
+    for s in sources:
+        g = {k: collections.Counter() for k in GROUPS + ("all",)}
+        lacking = 0
+        for i, r in nreqs.items():
+            if r["source"] != s or r["order"] != "original" or i not in npreds:
+                continue
+            if i not in bpreds:
+                lacking += 1
+                continue
+            gt = r["gt_code"]
+            pb, pn = top1(breqs[i], bpreds[i], rank_b), top1(r, npreds[i], rank_n)
+            covered = collections.defaultdict(set)   # code in the block -> its rules
+            for c in rank_n[(r["entity_id"], s)][:meta["rules_top"]]:
+                covered[c] = set(rules_of.get(plain(c), ()))
+            covered = {c: v for c, v in covered.items() if v}
+            ref_c, pick_c = gt in covered, pb in covered
+            grp = ("no block" if not covered else "ref + pick covered" if ref_c and pick_c and gt != pb
+                   else "ref covered only" if ref_c else "pick covered only" if pick_c else "other codes only")
+            for k in (grp, "all"):
+                x = g[k]
+                x["n"] += 1
+                x["base"] += pb == gt
+                x["rules"] += pn == gt
+                x["fixed"] += pb != gt and pn == gt
+                x["broken"] += pb == gt and pn != gt
+                x["moved, both wrong"] += pb != gt and pn != gt and pb != pn
+            if (pb == gt) != (pn == gt):
+                fixed = pn == gt
+                for rid in set().union(*(covered.get(c, set()) for c in {gt, pb, pn})):
+                    (rule_fx if fixed else rule_br)[rid] += 1
+                (pair_fx if fixed else pair_br)[(gt, pb if fixed else pn)] += 1
+        print(f"\n{s} ({args.model}, original order): stage-1 top code, {Path(args.base).name} -> "
+              f"{Path(args.rules_run).name}" + (f"; {lacking} request(s) without a base prediction skipped" if lacking else ""))
+        print(f"  {'group':<20} {'n':>5} {'@1 base':>8} {'@1 rules':>9} {'fixed':>6} {'broken':>7} {'net':>5} "
+              f"{'McNemar p':>10} {'moved, both wrong':>18}")
+        for k in GROUPS + ("all",):
+            x = g[k]
+            if not x["n"]:
+                continue
+            print(f"  {k:<20} {x['n']:>5} {x['base'] / x['n']:>8.3f} {x['rules'] / x['n']:>9.3f} {x['fixed']:>6} "
+                  f"{x['broken']:>7} {x['fixed'] - x['broken']:>+5} {mcnemar(x['fixed'], x['broken']):>10.3g} "
+                  f"{x['moved, both wrong']:>18}")
+    print("\n  groups use the base run's pick: 'pick covered' = a rule on the code stage 1 chose without rules")
+    for name, cnt, other in (("fixed", rule_fx, rule_br), ("broken", rule_br, rule_fx)):
+        if cnt:
+            print(f"\n  rules behind the {name} requests (also counted: the other side):")
+            for rid, m in cnt.most_common(args.examples):
+                t = " ".join(text[rid].split())
+                print(f"    {name} {m:3d} / {'broken' if name == 'fixed' else 'fixed'} {other[rid]:3d}  "
+                      f"{t[:100]}{'...' if len(t) > 100 else ''}")
+    for name, cnt, arrow in (("fixed", pair_fx, "reference <- base pick"), ("broken", pair_br, "reference -> new pick")):
+        if cnt:
+            print(f"\n  {name}, {arrow}:")
+            for (a, b), m in cnt.most_common(args.examples):
+                print(f"    {m:4d}  {a} {'<-' if name == 'fixed' else '->'} {b}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("parity", "flips"):
+        s = sub.add_parser(name)
+        s.add_argument("--base", required=True, help="the run built without --rules (e.g. drex_med_desc_notewin500)")
+        s.add_argument("--rules-run", required=True, help="the same build with --rules")
+        s.add_argument("--rules", help="the rules file, if it moved since the build (its sha256 must match)")
+    sub.choices["parity"].add_argument("--show", type=int, default=0, help="print N blocks (original order)")
+    f = sub.choices["flips"]
+    f.add_argument("--model", default="DREX", type=str.upper, choices=list(lh_core.MODELS_INFO))
+    f.add_argument("--sources", type=parse_sources, default=None, metavar="'A B'")
+    f.add_argument("--examples", type=int, default=15)
+    args = ap.parse_args()
+    {"parity": cmd_parity, "flips": cmd_flips}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

@@ -31,6 +31,12 @@ With --notes and --note-window B (instead of --max-note-chars), the excerpt is t
 mention (note[start:end]) to B characters after it, clipped where the note begins or ends. A cut inside the note moves
 outward to the nearest whitespace (at most 20 characters) and is shown as "..."; the header, question and options are
 the same as with --max-note-chars.
+With --rules cihi_rules.jsonl (cihi_rules.py), each request's context ends with "\n\nCoding rules for codes in this
+list:\n- [D62] <rule>\n- [J189, J159] <rule>": the rules of the codes among the retriever's first --rules-top (default
+20) codes of that source's list, each rule once with the listed codes it covers, in the order of their first code in the
+ranking (so the block does not depend on the option order). A list with no such code gets no block: its request is
+exactly the one built without --rules. Options are unchanged. Rules with an effective date are left out unless
+--rules-keep-dated.
 """
 import argparse
 import csv
@@ -343,6 +349,49 @@ def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+RULES_HEADER = "Coding rules for codes in this list:"
+
+
+def load_rules(path, keep_dated=False):
+    """cihi_rules.py's jsonl -> (plain code -> tuple of rule ids, rule id -> text, dated rules left out). A rule with an
+    'effective' date (it takes effect after the reference codes were assigned) is left out unless keep_dated."""
+    rules_of, text_id, dated = {}, {}, set()
+    with open(path, encoding="utf8") as fh:
+        for n, line in enumerate(fh, 1):
+            if not line.strip():
+                continue
+            d = json.loads(line)
+            if "code" not in d or not isinstance(d.get("rules"), list):
+                sys.exit(f"STOPPED: {path} line {n}: not a cihi_rules.py line (needs 'code' and 'rules')")
+            ids = []
+            for r in d["rules"]:
+                if r.get("effective") and not keep_dated:
+                    dated.add(r["text"])
+                    continue
+                i = text_id.setdefault(" ".join(r["text"].split()), len(text_id))
+                if i not in ids:
+                    ids.append(i)
+            code = plain(d["code"])
+            if code in rules_of:
+                sys.exit(f"STOPPED: {path}: code {code} appears twice")
+            if ids:
+                rules_of[code] = tuple(ids)
+    return rules_of, {i: t for t, i in text_id.items()}, len(dated)
+
+
+def rules_block(codes, rules_of, text):
+    """The rules covering `codes` (a ranking's first codes), each rule once with the listed codes it covers, rules in
+    the order of their first code in the ranking: ("" if none, number of rules)."""
+    by_rule = {}
+    for c in codes:
+        for i in rules_of.get(plain(c), ()):
+            by_rule.setdefault(i, []).append(c)
+    if not by_rule:
+        return "", 0
+    lines = [f"- [{', '.join(cs)}] {text[i]}" for i, cs in by_rule.items()]
+    return f"\n\n{RULES_HEADER}\n" + "\n".join(lines), len(by_rule)
+
+
 def cmd_build(args):
     data = json.load(open(args.src, encoding="utf8"))
     out = Path(args.run_dir).resolve()
@@ -409,6 +458,17 @@ def cmd_build(args):
         option_text = f"long_description+{args.synonyms}_synonyms_{args.synonym_pick}"
     elif args.synonym_pick != "fixed":
         sys.exit("STOPPED: --synonym-pick needs --synonyms N; nothing was written")
+    rules = None
+    if args.rules:   # a block of CIHI coding rules for the codes among the retriever's first --rules-top, after the context
+        if args.rules_top < 1:
+            sys.exit("STOPPED: --rules-top must be 1 or more; nothing was written")
+        rules_of, rule_text, n_dated = load_rules(args.rules, args.rules_keep_dated)
+        if not rules_of:
+            sys.exit(f"STOPPED: no rules read from {args.rules}; nothing was written")
+        rules = {"of": rules_of, "text": rule_text}
+        block_n, block_chars = {s: 0 for s in SOURCES}, []
+    elif args.rules_top != 20 or args.rules_keep_dated:
+        sys.exit("STOPPED: --rules-top / --rules-keep-dated need --rules; nothing was written")
     req_chars, shown_syn = [], []   # characters of each request (context + every option), synonyms shown per option
     rows = []
     lengths = {source: [] for source in SOURCES}
@@ -448,8 +508,15 @@ def cmd_build(args):
             rank = ranking.index(gt) + 1 if gt in ranking else None      # the retriever's rank of the reference code
             lengths[source].append(len(ranking))
             retr_rank[source].append(rank)
+            s_state = state
+            if rules is not None:   # this source's block: rules for its first --rules-top codes (as the retriever ranked)
+                blk, k = rules_block(ranking[:args.rules_top], rules["of"], rules["text"])
+                if k:
+                    s_state = state + blk
+                    block_n[source] += 1
+                    block_chars.append(len(blk))
             if desc:
-                req_chars.append(len(state) + sum(len(c) + len(option_of[c]) + 6 for c in ranking))
+                req_chars.append(len(s_state) + sum(len(c) + len(option_of[c]) + 6 for c in ranking))
                 if syn is not None:
                     shown_syn.extend(n_syn[c] for c in ranking)
             for order in ORDERS:
@@ -462,7 +529,7 @@ def cmd_build(args):
                              "gt_position": codes.index(gt) + 1 if rank is not None else None,
                              "retriever_rank": rank, "rank1_correct": rank == 1, "codes": codes, "option_text": option_text,
                              "top": top,
-                             "record": {"state": state, "questions": {lh_core.QUESTION_ID: {
+                             "record": {"state": s_state, "questions": {lh_core.QUESTION_ID: {
                                  "type": "choice", "instructions": QUESTION if notes is None else QUESTION_NOTE,
                                  "criteria": {c: option_of[c] if desc else None for c in codes}}}}})
     held = "a source's whole ranking" if top is None else f"the first {top} codes of a source's ranking"
@@ -513,7 +580,13 @@ def cmd_build(args):
         **({"mention_past_cut": past_cut} if notes is not None and window is None else {}),
         **({"window_chars_min_median_max": [min(win_chars), statistics.median(win_chars), max(win_chars)],
             "windows_clipped_at_note_start": clip_start, "windows_clipped_at_note_end": clip_end}
-           if notes is not None and window is not None else {})})
+           if notes is not None and window is not None else {}),
+        **({"rules": str(Path(args.rules).resolve()), "rules_sha256": sha(args.rules), "rules_top": args.rules_top,
+            "rules_keep_dated": args.rules_keep_dated, "rules_distinct": len(rules["text"]),
+            "rules_codes": len(rules["of"]), "rules_dated_left_out": n_dated,
+            "rules_block_entities_per_source": block_n,
+            "rules_block_chars_min_median_max": ([min(block_chars), statistics.median(block_chars), max(block_chars)]
+                                                 if block_chars else None)} if rules is not None else {})})
     print(f"options: {'code + ' + option_text if desc else 'bare codes'}; {'whole lists' if top is None else f'top {top} per list'}")
     if origin:
         print(f"  lists: stage-1 {origin['stage1_model']} order from {origin['stage1_run']} for "
@@ -548,6 +621,14 @@ def cmd_build(args):
                   f"from entity_text: {span_mismatch}")
         if span_mismatch:
             print(f"WARNING: {span_mismatch} mentions do not match their note at start:end (5% or more stops the build)")
+    if rules is not None:
+        bc = sorted(block_chars)
+        print(f"rules: {len(rules['text'])} distinct over {len(rules['of'])} codes from {args.rules}"
+              + (f"; {n_dated} dated rule(s) left out" if n_dated else "") + f". After the context, '{RULES_HEADER}' "
+              f"with the rules of the retriever's first {args.rules_top} codes of each list (each rule once):")
+        print("  entities with a block: " + ", ".join(f"{s} {block_n[s]}/{len(data)}" for s in SOURCES))
+        if bc:
+            print(f"  block characters: median {statistics.median(bc):g}, p90 {bc[int(0.9 * (len(bc) - 1))]}, max {bc[-1]}")
     print(f"wrote {len(rows)} requests for {len(data)} entities ({sum(r['n_options'] for r in rows)} options in all) -> {out/'requests.jsonl'}")
 
 
@@ -894,6 +975,12 @@ if __name__ == "__main__":
     b.add_argument("--note-window", type=int, default=None, metavar="B",
                    help="with --notes: instead of the note's start, the note from B characters before the entity to B "
                         "after it (clipped where the note ends; not with --max-note-chars)")
+    b.add_argument("--rules", help="cihi_rules.jsonl (cihi_rules.py): after the context, a block of the coding rules for "
+                   "the codes among the retriever's first --rules-top of each list, each rule once with its codes")
+    b.add_argument("--rules-top", type=int, default=20, metavar="K",
+                   help="with --rules: the rules of the retriever's first K codes (default 20); the options are unchanged")
+    b.add_argument("--rules-keep-dated", action="store_true",
+                   help="with --rules: also show rules with an effective date (left out by default)")
     r = sub.add_parser("report"); r.add_argument("--run-dir", required=True)
     r.add_argument("--smoke", action="store_true", help="report the smoke-test predictions (written as *_smoke.csv/.md)")
     r.add_argument("--sources", type=parse_sources, default=None, metavar="'A B'",
