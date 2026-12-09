@@ -462,7 +462,7 @@ def main():
               f"Entities: {n} (in both folders).\n")
     md.append(f"- Retriever folder: `{R['dir']}`\n- DM folder: `{D['dir']}` (DM run `{s['dm_run']}`, "
               f"DM order from the {s['order']} requests)")
-    keys = ["note", "max_note_chars", "notes_sha256", "entity_text", "max_new_tokens", "stop_tokens", "llm_model",
+    keys = ["note", "max_note_chars", "note_window", "notes_sha256", "entity_text", "max_new_tokens", "stop_tokens", "llm_model",
             "format", "descriptions_sha256"]
     rows = []
     for key in keys:

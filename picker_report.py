@@ -121,16 +121,23 @@ def main():
     widths = [max(len(t[i]) for t in table) for i in range(len(head))]
     text = ["  ".join(c.ljust(w) for c, w in zip(t, widths)) for t in table]
     text.insert(1, "  ".join("-" * w for w in widths))
-    note = "none" if s["note"] == "none" else f"the first {s['max_note_chars']} characters of each entity's note"
+    note = ("none" if s["note"] == "none" else f"the first {s['max_note_chars']} characters of each entity's note"
+            if s["note"] == "first" else f"{s['note_window']} characters each side of the mention (the DM's note-window cut)")
     notes = [f"DM run: {s['dm_run']} (DM order from the {s['order']} requests); format {s['format']}; note: {note}; "
              f"stop tokens: {s['stop_tokens']}; entity text: {s.get('entity_text', 'expanded')}; "
              f"max_new_tokens: {s['max_new_tokens']}" + (f"; SMOKE: first {s['limit']} entities only" if s["limit"] else "")]
     if s.get("candidates") == "retriever":
         notes.append("Candidates: the retriever's own top K in retriever order (no DM). In the RETRIEVER rows the dm_* "
                      "columns describe the retriever: dm_hit@K = the retriever's recall@K, dm_top1 = its first code")
-    if s["note"] != "none":
+    if s["note"] == "first":
         notes.append("Mention past the note cut (the LLM sees the note without it): " + ", ".join(
             f"{c['source']}/{c['dm']}: {c.get('mention_past_cut', 0)}/{c['entities']}" for c in meta["counts"]))
+    if s["note"] == "window":
+        notes.append("Note excerpt characters min/median/max: " + ", ".join(
+            f"{c['source']}/{c['dm']}: {'/'.join(map(str, c['window_chars_min_median_max']))}"
+            for c in meta["counts"] if c.get("window_chars_min_median_max"))
+            + f". Check against the DM's own note window: {meta.get('dm_window_parity', 'not recorded')}")
+    if s["note"] != "none":
         bad = [c for c in meta["counts"] if c.get("span_mismatch")]
         if bad:
             notes.append("WARNING: note text at start:end differs from the entity text: " + ", ".join(

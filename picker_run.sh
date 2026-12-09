@@ -7,10 +7,12 @@
 #
 #   The LLM sees each DM's top K codes (sorted by the DM's probabilities); with --note first also the first
 #   --max-note-chars (default 4000) characters of the entity's clinical note (NOTES in picker.conf), as the original
-#   picker. A K above what a DM read (MedDecider-31B: 10) reads N/A. Every source x DM x K is one picker config.
+#   picker; with --note window --note-window B the note from B characters before the mention to B after it (the DM's
+#   --note-window cut). A K above what a DM read (MedDecider-31B: 10) reads N/A. Every source x DM x K is one config.
 #   options: --dm-run NAME (a folder under DM_RESULTS_DIR, or a full path; required)  --dms "DREX MEDDECIDER31"
 #            --sources "A B" (default: all)  --ks "3,5,10,20"  --format native|requests (default native)
-#            --note none|first (default none)  --max-note-chars N (default 4000)
+#            --note none|first|window (default none)  --max-note-chars N (--note first; default 4000)
+#            --note-window B (--note window: characters each side of the mention, e.g. 500)
 #            --candidates retriever (no DM: the retriever's own top K in its order, as the original RAG picker)
 #            --stop-tokens tokenizer_eos (the original script's generation; default: the model's own end tokens)
 #            --entity-text mention (entity_text alone, as the RAG pipeline's picker; default expanded: the DM's input)
@@ -26,7 +28,7 @@
 set -Eeuo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONF="$HERE/picker.conf"; DM_RUN=""; DMS="DREX MEDDECIDER31"; SOURCES_ARG=""; KS_ARG="3,5,10,20"; FORMAT="native"
-NOTE="none"; NOTE_CHARS=4000; CANDIDATES="dm"; DMS_SET=0; STOP_TOKENS="generation_config"; ENTITY_TEXT="expanded"; MAX_NEW=512; LIMIT=""; NAME=""; GPU_ARG=""; FOREGROUND=0; REPORT_ONLY=0; VALIDATE_ONLY=0; BATCH=1
+NOTE="none"; NOTE_CHARS=4000; NOTE_CHARS_SET=0; NOTE_WIN=""; CANDIDATES="dm"; DMS_SET=0; STOP_TOKENS="generation_config"; ENTITY_TEXT="expanded"; MAX_NEW=512; LIMIT=""; NAME=""; GPU_ARG=""; FOREGROUND=0; REPORT_ONLY=0; VALIDATE_ONLY=0; BATCH=1
 while [ $# -gt 0 ]; do
     case "$1" in
         --dm-run) DM_RUN="${2:?--dm-run needs a folder}"; shift 2 ;;
@@ -35,8 +37,9 @@ while [ $# -gt 0 ]; do
         --sources) SOURCES_ARG="${2:?--sources needs a list}"; shift 2 ;;
         --ks) KS_ARG="${2:?--ks needs a list such as 3,5,10,20}"; shift 2 ;;
         --format) FORMAT="${2:?--format needs native or requests}"; shift 2 ;;
-        --note) NOTE="${2:?--note needs none or first}"; shift 2 ;;
-        --max-note-chars) NOTE_CHARS="${2:?--max-note-chars needs a number}"; shift 2 ;;
+        --note) NOTE="${2:?--note needs none, first or window}"; shift 2 ;;
+        --max-note-chars) NOTE_CHARS="${2:?--max-note-chars needs a number}"; NOTE_CHARS_SET=1; shift 2 ;;
+        --note-window) NOTE_WIN="${2:?--note-window needs a number}"; shift 2 ;;
         --stop-tokens) STOP_TOKENS="${2:?--stop-tokens needs generation_config or tokenizer_eos}"; shift 2 ;;
         --entity-text) ENTITY_TEXT="${2:?--entity-text needs expanded or mention}"; shift 2 ;;
         --max-new-tokens) MAX_NEW="${2:?--max-new-tokens needs a number}"; shift 2 ;;
@@ -48,7 +51,7 @@ while [ $# -gt 0 ]; do
         --foreground) FOREGROUND=1; shift ;;
         --report-only) REPORT_ONLY=1; shift ;;
         --validate-only) VALIDATE_ONLY=1; shift ;;
-        -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,27p' "$0"; exit 0 ;;
         *) echo "unknown option: $1 (see --help)"; exit 2 ;;
     esac
 done
@@ -65,7 +68,13 @@ for v in LLM_MODEL LLM_ENV DM_RESULTS_DIR PICKER_RESULTS_DIR; do
     [[ "${!v}" =~ ^[[:space:]]|[[:space:]]$ ]] && stop "$v in $CONF starts or ends with a space: \"${!v}\""
 done
 [ -f "$LLM_MODEL/config.json" ] || stop "LLM_MODEL $LLM_MODEL has no config.json (point it at the model folder, e.g. MODELS/gemma-4-31b-it)"
-[[ "$NOTE" =~ ^(none|first)$ ]] || stop "--note must be none or first"
+[[ "$NOTE" =~ ^(none|first|window)$ ]] || stop "--note must be none, first or window"
+if [ "$NOTE" = window ]; then
+    [[ "$NOTE_WIN" =~ ^[0-9]+$ && "$NOTE_WIN" -ge 1 ]] || stop "--note window needs --note-window B (a whole number of 1 or more)"
+    [ "$NOTE_CHARS_SET" = 0 ] || stop "--max-note-chars is for --note first; --note window does not cut the note"
+else
+    [ -z "$NOTE_WIN" ] || stop "--note-window is only used with --note window"
+fi
 [[ "$CANDIDATES" =~ ^(dm|retriever)$ ]] || stop "--candidates must be dm or retriever"
 if [ "$CANDIDATES" = retriever ]; then
     [ "$DMS_SET" = 0 ] || stop "--candidates retriever uses no DM; leave out --dms"
@@ -106,7 +115,7 @@ cd "$HERE"
 case "$DM_RUN" in /*) DM_DIR="$DM_RUN" ;; *) DM_DIR="$DM_RESULTS_DIR/$DM_RUN" ;; esac
 [ -f "$DM_DIR/requests.jsonl" ] || stop "$DM_DIR has no requests.jsonl (is --dm-run a DM run folder?)"
 if [ -z "$NAME" ]; then
-    NAME="$(basename "$DM_DIR")__llm$([ "$CANDIDATES" = retriever ] && echo _retriever || true)$([ "$STOP_TOKENS" = tokenizer_eos ] && echo _tokeos || true)$([ "$ENTITY_TEXT" = mention ] && echo _mention || true)$([ "$MAX_NEW" != 512 ] && echo "_mnt$MAX_NEW" || true)$([ "$NOTE" = first ] && echo "_note$NOTE_CHARS" || true)$([ "$FORMAT" = requests ] && echo _requests || true)$([ -n "$LIMIT" ] && echo "_smoke$LIMIT" || true)"
+    NAME="$(basename "$DM_DIR")__llm$([ "$CANDIDATES" = retriever ] && echo _retriever || true)$([ "$STOP_TOKENS" = tokenizer_eos ] && echo _tokeos || true)$([ "$ENTITY_TEXT" = mention ] && echo _mention || true)$([ "$MAX_NEW" != 512 ] && echo "_mnt$MAX_NEW" || true)$([ "$NOTE" = first ] && echo "_note$NOTE_CHARS" || true)$([ "$NOTE" = window ] && echo "_notewin$NOTE_WIN" || true)$([ "$FORMAT" = requests ] && echo _requests || true)$([ -n "$LIMIT" ] && echo "_smoke$LIMIT" || true)"
 fi
 case "$NAME" in /*) OUT="$NAME" ;; *) OUT="$PICKER_RESULTS_DIR/$NAME" ;; esac
 
@@ -116,10 +125,12 @@ if [ "$REPORT_ONLY" = 1 ]; then
 fi
 
 # ---- stage 1 (this terminal): build and validate -----------------------------------------------------------------------
-say "DM run $DM_DIR | DMs $DMS | sources ${SOURCES_ARG:-all} | K $KS_ARG | format $FORMAT | note: $([ "$NOTE" = none ] && echo none || echo "first $NOTE_CHARS chars") | entity text $ENTITY_TEXT | max_new_tokens $MAX_NEW | GPU $GPU"
+say "DM run $DM_DIR | DMs $DMS | sources ${SOURCES_ARG:-all} | K $KS_ARG | format $FORMAT | note: $(case "$NOTE" in none) echo none ;; first) echo "first $NOTE_CHARS chars" ;; window) echo "$NOTE_WIN chars each side of the mention" ;; esac) | entity text $ENTITY_TEXT | max_new_tokens $MAX_NEW | GPU $GPU"
 build=("$PY" picker_build.py --dm-run "$DM_DIR" --out "$OUT" --llm-model "$LLM_MODEL" --candidates "$CANDIDATES" --ks "$KS_ARG"
-       --format "$FORMAT" --stop-tokens "$STOP_TOKENS" --note "$NOTE" --max-note-chars "$NOTE_CHARS"
+       --format "$FORMAT" --stop-tokens "$STOP_TOKENS" --note "$NOTE"
        --entity-text "$ENTITY_TEXT" --max-new-tokens "$MAX_NEW")
+[ "$NOTE" != window ] && build+=(--max-note-chars "$NOTE_CHARS")
+[ "$NOTE" = window ] && build+=(--note-window "$NOTE_WIN")
 [ "$NOTE" != none ] && build+=(--notes "$NOTES")
 [ "$CANDIDATES" = dm ] && build+=(--dms "$DMS")
 [ -n "$SOURCES_ARG" ] && build+=(--sources "$SOURCES_ARG")

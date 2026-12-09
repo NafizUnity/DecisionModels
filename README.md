@@ -454,7 +454,8 @@ most equal the retriever's hit@K. Choose K on the command line; use one folder p
 
 The decision model (DM) reranks each retriever list. The LLM picker (Gemma 4 31B, `llm_picker.py`, the RealData copy
 of `GeminiOps/run_rag_picker.py`) then sees the DM's top K codes with their descriptions and picks one. It sees the same
-entity text as the DM. By default it sees no clinical note; with `--note first` it also sees the note (below). It
+entity text as the DM. By default it sees no clinical note; with `--note first` (the note's start) or `--note window` (around the mention)
+it also sees the note (below). It
 needs a finished DM run built with `--desc`.
 
     cp picker.conf.example picker.conf      # once: LLM_MODEL, LLM_ENV, DM_RESULTS_DIR, PICKER_RESULTS_DIR, CONDA, GPU
@@ -489,6 +490,31 @@ Folders are named `<dm run>__llm_note4000`.
 
     bash picker_run.sh --dm-run real_whole_list_desc --dms "DREX MEDDECIDER31" --sources rrf_fsn+syn --ks 3 \
          --note first --limit 5 --batch-size 8 --foreground                      # smoke
+
+**With a note window around the mention.** `--note window --note-window B` shows the note from B characters before
+the mention to B characters after it, in the same original prompt (note section). The cut is the DM build's own
+`--note-window` function: cuts move to whitespace and show as "...". Each entity carries its own excerpt
+(`note_excerpt`) and keeps its real `note_id`, so prediction files still match on (note_id, start, end) and
+failure_analysis.py still folds by note. The picker's note cut is set to the longest excerpt, so it never shortens one.
+`--max-note-chars` is not used in this mode.
+
+Checks:
+- **Against the DM.** When the DM run was built with the same `--note-window` and notes file (e.g.
+  `drex_med_desc_notewin500` with B = 500), every excerpt is checked against the DM's own context, and the build stops
+  on any difference. Otherwise the build and the report say that no check was possible.
+- **Notes file.** The build stops when more than 5% of mentions are not at `start:end` of their note (a wrong notes
+  file would centre the windows on other text).
+- **At validation,** llm_picker.py stops when:
+  - only some entities have an excerpt;
+  - an excerpt is empty;
+  - an excerpt is longer than the note cut;
+  - excerpts come with `use_note: false`.
+
+The excerpt is part of the cache key, so two mentions in one note are never given one answer. Folders are named
+`<dm run>__llm..._notewin<B>`.
+
+    bash picker_run.sh --dm-run drex_med_desc_notewin500 --dms DREX --sources rrf_csv+fsn+syn --ks 20 \
+         --note window --note-window 500 --max-new-tokens 8192 --limit 2 --foreground    # smoke
 
 **Retriever baseline (no DM).** `--candidates retriever` gives the LLM the retriever's own top K from the fused ranking
 file, in retriever order, with no reranked JSON: the original RAG picker's input. Leave out `--dms`. Its rows are named

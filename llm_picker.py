@@ -16,6 +16,10 @@ RealData copy of GeminiOps/run_rag_picker.py. Changes from the uploaded file (se
     "native" (default) reads the consolidated JSON as before. A candidate list may be shorter than candidate_pool.
   - several --config files in one call share one model load; a config whose output exists is skipped.
   - model.batch_size > 1 (transformers backend) answers several entities per generate call; 1 (default) is unchanged.
+  - an entity may carry its own note_excerpt (picker_build.py --note window): the prompt's note section then shows that
+    excerpt (same prompt, cut at run.max_note_chars as before) instead of its note's text, and the excerpt is part of
+    the cache key. Either every entity of an input has one or none does; an excerpt longer than run.max_note_chars,
+    or excerpts with run.use_note false, stop the run at validation.
 """
 
 from __future__ import annotations
@@ -106,16 +110,41 @@ def parse_pick(raw: str) -> str:
         return m.group(0) if m else ""
 
 
-def cache_key(note_id, entity_text, source_method, k, codes, standards="") -> str:
+def cache_key(note_id, entity_text, source_method, k, codes, standards="", excerpt=None) -> str:
     """Keyed on everything that determines the pick, so a changed candidate set
     (e.g. re-retrieval) invalidates the entry. A non-empty standards block adds
     its hash, so editing the standards re-picks while an entity without any keeps
     its baseline key. Clear the cache if the model or base prompt changes, since
-    those are not part of the key."""
+    those are not part of the key. RealData: an entity's own note excerpt adds its
+    hash (two mentions of one note see different excerpts); without one the key is
+    unchanged."""
     key = f"{note_id}|{entity_text}|{source_method}|{k}|{','.join(codes)}"
     if standards:
         key += "|cs:" + hashlib.sha1(standards.encode("utf-8")).hexdigest()[:12]
+    if excerpt is not None:
+        key += "|nx:" + hashlib.sha1(excerpt.encode("utf-8")).hexdigest()[:16]
     return key
+
+
+def note_for(entity, notes):
+    """RealData: the note text the prompt shows for an entity: its own excerpt when it has one, else its note's text."""
+    excerpt = entity.get("note_excerpt")
+    return excerpt if excerpt is not None else notes.get(entity["note_id"], "")
+
+
+def check_excerpts(entities, run):
+    """RealData: every entity has a note excerpt or none does; with excerpts the prompt must show the note and its cut
+    (run.max_note_chars) must not shorten any excerpt."""
+    have = sum(e.get("note_excerpt") is not None for e in entities)
+    if have not in (0, len(entities)):
+        raise ValueError(f"{have} of {len(entities)} entities have a note_excerpt; expected all or none")
+    if not have:
+        return
+    if not run.get("use_note", True):
+        raise ValueError("the entities have note excerpts but run.use_note is false")
+    longest = max(len(e["note_excerpt"]) for e in entities)
+    if type(run.get("max_note_chars")) is not int or longest > run["max_note_chars"]:
+        raise ValueError(f"run.max_note_chars ({run.get('max_note_chars')}) would cut a note excerpt of {longest} characters")
 
 
 def build_prompts(entity_text, candidates, note_text, max_note_chars, standards="", use_note=True):
@@ -1184,6 +1213,9 @@ def prepare_inputs(document, pool_size, reranked=None):
             for code in candidates:
                 if not descriptions.get(code):
                     raise ValueError(f"{entity_id}: missing description for {code}")
+            excerpt = entity.get("note_excerpt")   # RealData: picker_build.py --note window
+            if excerpt is not None and (not isinstance(excerpt, str) or not excerpt.strip()):
+                raise ValueError(f"{entity_id}: note_excerpt must be a non-empty string")
             entities.append({
                 "entity_id": entity_id,
                 "note_id": note_id,
@@ -1192,6 +1224,7 @@ def prepare_inputs(document, pool_size, reranked=None):
                 "end": entity["end"],
                 "ground_truth_codes": [dotless(entity["ground_truth_code"])],
                 "candidate_codes": candidates,
+                "note_excerpt": excerpt,
             })
 
     if not entities:
@@ -1225,6 +1258,9 @@ def prepare_requests(path, pool_size):
                 raise ValueError(f"{entity_id}: missing description for {code}")
             if descriptions.setdefault(code, text) != text:
                 raise ValueError(f"{code} has two different descriptions")
+        excerpt = row.get("note_excerpt")   # RealData: picker_build.py --note window
+        if excerpt is not None and (not isinstance(excerpt, str) or not excerpt.strip()):
+            raise ValueError(f"{entity_id}: note_excerpt must be a non-empty string")
         entities.append({
             "entity_id": entity_id,
             "note_id": note_id,
@@ -1233,6 +1269,7 @@ def prepare_requests(path, pool_size):
             "end": row.get("end", 0),
             "ground_truth_codes": [dotless(row["ground_truth_code"])],
             "candidate_codes": candidates,
+            "note_excerpt": excerpt,
         })
     if not entities:
         raise ValueError("input has no entities")
@@ -1242,6 +1279,7 @@ def prepare_requests(path, pool_size):
 def run_picker(inputs, run, model, run_id, standards_path, output, llm=None):
     """Select one code per entity with the pipeline prompt and model backends."""
     entities, notes, descriptions = inputs
+    check_excerpts(entities, run)   # RealData: also checked at load_config; repeated here for direct callers
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     backend = model.get("backend", "transformers")
     k = run["k"]
@@ -1265,10 +1303,11 @@ def run_picker(inputs, run, model, run_id, standards_path, output, llm=None):
         for entity in entities:
             candidates = entity["candidate_codes"][:k]
             block = standards_block(candidates, std_rows, max_chars)[0] if std_rows else ""
-            key = cache_key(entity["note_id"], entity["entity_text"], RANKING_KEY, k, candidates, block)
+            key = cache_key(entity["note_id"], entity["entity_text"], RANKING_KEY, k, candidates, block,
+                            entity.get("note_excerpt"))
             if key not in todo:
                 cands = [{"code": code, "description": descriptions.get(code, "")} for code in candidates]
-                todo[key] = (entity["entity_text"], cands, notes.get(entity["note_id"], ""), block)
+                todo[key] = (entity["entity_text"], cands, note_for(entity, notes), block)
         keys = sorted(todo, key=lambda kk: len(json.dumps(todo[kk])))   # similar lengths together: less padding
         for i in tqdm(range(0, len(keys), batch_size), desc=f"RAG picker [{run_id}] batches of {batch_size}"):
             chunk = keys[i:i + batch_size]
@@ -1282,11 +1321,12 @@ def run_picker(inputs, run, model, run_id, standards_path, output, llm=None):
             standards_block(candidates, std_rows, max_chars) if std_rows else ("", 0, 0)
         )
         dropped += n_dropped
-        key = cache_key(entity["note_id"], entity["entity_text"], RANKING_KEY, k, candidates, block)
+        key = cache_key(entity["note_id"], entity["entity_text"], RANKING_KEY, k, candidates, block,
+                        entity.get("note_excerpt"))
         if key not in cache:
             prompt_cands = [{"code": code, "description": descriptions.get(code, "")} for code in candidates]
             cache[key] = call_picker(
-                llm, entity["entity_text"], prompt_cands, notes.get(entity["note_id"], ""),
+                llm, entity["entity_text"], prompt_cands, note_for(entity, notes),
                 run["max_note_chars"], model["max_new_tokens"], block, use_note,
             )
         rows.append(prediction_row(entity, candidates, cache[key]["chosen"], n_standards,
@@ -1301,7 +1341,10 @@ def run_picker(inputs, run, model, run_id, standards_path, output, llm=None):
         raise ValueError(f"output already exists: {output}")
     # RealData: the settings that change the picks (bf16 results depend on the batch size), next to the output
     output.with_name(output.name + ".meta.json").write_text(json.dumps(
-        {"model": model, "k": k, "use_note": use_note, "entities": len(rows), "model_calls": len(cache)}, indent=1) + "\n",
+        {"model": model, "k": k, "use_note": use_note, "entities": len(rows), "model_calls": len(cache),
+         **({"note_window": run["note_window"]} if "note_window" in run else {}),
+         **({"note_excerpts": True} if any(e.get("note_excerpt") is not None for e in entities) else {})},
+        indent=1) + "\n",
         encoding="utf-8")
     tmp.replace(output)
     bad = sum(r["status"] != "ok" for r in rows)
@@ -1356,6 +1399,7 @@ def load_config(config_path):
         if reranked_path is not None and reranked is None:
             raise ValueError("reranked JSON must be an object, got null")
         inputs = prepare_inputs(read_json(input_path), pool_size, reranked)
+    check_excerpts(inputs[0], run)   # RealData: note excerpts all-or-none, shown, never cut
     return inputs, run, model, f"{run_name}-{model_key}", standards, output, k, pool_size
 
 

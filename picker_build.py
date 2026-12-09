@@ -31,6 +31,13 @@ and end come from requests.jsonl (DM runs built with them), else from the DM's i
 the DM build_meta.json, checked by sha256). notes.jsonl lines hold note_id and note_text. It stops if an entity has no
 note_id or its note is missing. It counts mentions that lie past the cut (the LLM does not see them in the note) and
 mentions whose note text at start:end does not match the entity text.
+
+Note window (--note window --note-window B --notes notes.jsonl): the LLM sees the note from B characters before the
+mention to B characters after it, cut by the same function as the DM's --note-window build (decision_eval.note_window:
+cuts moved to whitespace, shown as "..."), in the original prompt's note section. Each entity carries its own excerpt
+(note_excerpt) and keeps its real note_id; the configs' max_note_chars is set to the longest excerpt, so the picker's
+note cut never shortens one. When the DM run was built with the same --note-window and notes file, every excerpt is
+checked against the DM's own context (it stops on any difference); otherwise the build says that no check was possible.
 Output folders hold entity text and notes: keep them on the server, like the DM run folders. Standard library only.
 """
 import argparse
@@ -43,12 +50,33 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import lh_core  # noqa: E402
-from decision_eval import ORDERS, SOURCES, load_descriptions, load_notes, parse_ks, squash  # noqa: E402
+from decision_eval import (ORDERS, SOURCES, load_descriptions, load_notes, note_window, parse_ks, squash,  # noqa: E402
+                           window_context)
 from run_decision_model import model_view, parse_sources, rank_options, retriever_rankings  # noqa: E402
 
 DM_NAMES = tuple(lh_core.MODELS_INFO)
 RETRIEVER = "RETRIEVER"   # --candidates retriever: the row name in place of a DM
-NOTE_MODES = ("none", "first")   # none: no clinical note; first: the note's first --max-note-chars characters
+# none: no clinical note; first: the note's first --max-note-chars characters; window: --note-window characters each
+# side of the mention (as the DM's --note-window build)
+NOTE_MODES = ("none", "first", "window")
+DEFAULT_NOTE_CHARS = 4000
+
+
+def window_parity(reqs, keep, links, notes, b, state):
+    """Requests of the kept entities whose context is not the DM's note-window context rebuilt now (a rules block after
+    it is allowed). Returns (requests checked, ids that differ)."""
+    checked, bad = 0, []
+    for r in reqs:
+        e = r["entity_id"]
+        if e not in keep:
+            continue
+        nid, start, end = links[e]
+        want = window_context(notes[nid], start, end, b, state[e])
+        got = r["record"]["state"]
+        checked += 1
+        if got != want and not got.startswith(want + "\n\n"):
+            bad.append(r["request_id"])
+    return checked, bad
 
 
 def sha256(path):
@@ -106,15 +134,19 @@ def main():
                     help="which DM request to take the probabilities from (default original)")
     ap.add_argument("--format", default="native", choices=("native", "requests"))
     ap.add_argument("--note", default="none", choices=NOTE_MODES,
-                    help="none: no clinical note (default); first: the note's first --max-note-chars characters")
-    ap.add_argument("--notes", default=None, help="notes.jsonl (note_id, note_text); needed with --note first")
+                    help="none: no clinical note (default); first: the note's first --max-note-chars characters; "
+                         "window: --note-window characters each side of the mention")
+    ap.add_argument("--notes", default=None, help="notes.jsonl (note_id, note_text); needed with --note first/window")
+    ap.add_argument("--note-window", type=int, default=None,
+                    help="with --note window: characters before and after the mention (e.g. 500, as the DM's build)")
     ap.add_argument("--stop-tokens", default="generation_config", choices=("generation_config", "tokenizer_eos"),
                     help="generation_config: stop at the model's end tokens; tokenizer_eos: the original script's behaviour")
     ap.add_argument("--entity-text", default="expanded", choices=("expanded", "mention"),
                     help="expanded: the DM's input, entity_text (expanded: query_text) (default); mention: entity_text "
                          "only, as written in the fused ranking file")
     ap.add_argument("--max-new-tokens", type=int, default=512)
-    ap.add_argument("--max-note-chars", type=int, default=4000)
+    ap.add_argument("--max-note-chars", type=int, default=None,
+                    help=f"with --note first: the note's first N characters (default {DEFAULT_NOTE_CHARS}); not with --note window")
     ap.add_argument("--limit", type=int, default=None, help="only the first N entities (a smoke test)")
     args = ap.parse_args()
 
@@ -139,10 +171,19 @@ def main():
     if not Path(args.llm_model).is_dir():
         sys.exit(f"STOPPED: --llm-model {args.llm_model} is not a folder")
     if (args.note != "none") != bool(args.notes):
-        sys.exit("STOPPED: --note first needs --notes notes.jsonl, and --notes is only used with --note first")
+        sys.exit("STOPPED: --note first/window needs --notes notes.jsonl, and --notes is only used with --note first/window")
     if args.notes and not Path(args.notes).is_file():
         sys.exit(f"STOPPED: --notes {args.notes} not found")
-    if args.max_note_chars < 1:
+    if args.note == "window":
+        if args.note_window is None or args.note_window < 1:
+            sys.exit("STOPPED: --note window needs --note-window B (1 or more characters each side of the mention)")
+        if args.max_note_chars is not None:
+            sys.exit("STOPPED: --max-note-chars cuts the note's start (--note first); --note window does not cut, leave it out")
+    elif args.note_window is not None:
+        sys.exit("STOPPED: --note-window is only used with --note window")
+    if args.note != "window" and args.max_note_chars is None:
+        args.max_note_chars = DEFAULT_NOTE_CHARS   # as before, so folders built before this keep matching
+    if args.max_note_chars is not None and args.max_note_chars < 1:
         sys.exit("STOPPED: --max-note-chars must be 1 or more")
     if args.max_new_tokens < 1:
         sys.exit("STOPPED: --max-new-tokens must be 1 or more")
@@ -212,6 +253,36 @@ def main():
         shown_text = state
     n_expanded = sum(shown_text[e] != state[e] for e in keep) if args.entity_text == "mention" else 0
 
+    # ---- --note window: each entity's own excerpt, and a check against the DM's context when it saw the same window ----
+    excerpts, parity = {}, None
+    if args.note == "window":
+        for e in keep:
+            nid, start, end = links[e]
+            note = notes[nid]
+            if not (isinstance(start, int) and isinstance(end, int) and 0 <= start <= end <= len(note)):
+                sys.exit(f"STOPPED: {e}: start/end ({start}, {end}) do not lie inside its note ({len(note)} characters)")
+            excerpts[e] = note_window(note, start, end, args.note_window)
+        if not all(x[0].strip(". ") for x in excerpts.values()):
+            sys.exit("STOPPED: an entity's note excerpt is empty; check the notes file and the note links")
+        # the window is centred on start:end, so a wrong notes file centres it on other text (the DM build's rule)
+        off = sorted(e for e in keep if not squash(state[e]).startswith(
+            squash(notes[links[e][0]][links[e][1]:links[e][2]]) or "\0"))
+        if len(off) > 0.05 * len(keep):
+            sys.exit(f"STOPPED: {len(off)} of {len(keep)} mentions are not at start:end of their note in {args.notes} "
+                     f"(first: {off[:5]}); is it the notes file of this DM run?")
+        same_notes = build.get("notes_sha256") == sha256(args.notes)
+        if build.get("note_mode") == "window" and build.get("note_window") == args.note_window and same_notes:
+            checked, bad = window_parity(reqs, keep, links, notes, args.note_window, state)
+            if bad:
+                sys.exit(f"STOPPED: {len(bad)} of {checked} DM requests hold another note window than the one rebuilt "
+                         f"now (first: {bad[:5]}); report it as a bug")
+            parity = f"checked: all {checked} DM requests of these entities hold this excerpt"
+        elif build.get("note_mode") == "window":
+            parity = (f"not checked: the DM run used a {build.get('note_window')}-character window"
+                      + ("" if same_notes else " and another notes file"))
+        else:
+            parity = f"not checked: the DM run had note mode {build.get('note_mode') or 'none'} (no window to compare)"
+
     settings = {"dm_run": str(dm_run), "requests_sha256": requests_sha, "predictions_sha256": pred_sha,
                 "descriptions": str(desc_path), "descriptions_sha256": build["descriptions_sha256"],
                 "dms": dms, "sources": sources, "ks": args.ks, "order": args.order, "format": args.format,
@@ -223,6 +294,8 @@ def main():
         settings["entity_text"] = args.entity_text
     if args.note != "none":   # added only with notes, so no-note folders built before this keep matching
         settings.update(notes=str(Path(args.notes).resolve()), notes_sha256=sha256(args.notes), note_link_from=link_from)
+    if args.note == "window":   # likewise
+        settings["note_window"] = args.note_window
     meta_path = out / "build_meta.json"
     if meta_path.exists():
         old = json.loads(meta_path.read_text())
@@ -272,18 +345,27 @@ def main():
             for e in entities:
                 eid = e["r"]["entity_id"]
                 nid, start, end = links[eid] if links else (eid, 0, 0)
-                e.update(note_id=nid, start=start, end=end, note_text=notes.get(nid, ""), text=shown_text[eid])
+                e.update(note_id=nid, start=start, end=end, note_text=notes.get(nid, ""), text=shown_text[eid],
+                         excerpt=excerpts[eid][0] if excerpts else None)
             cnt = {"source": source, "dm": dm, "entities": len(entities), "skipped_no_dm_result": skipped,
                    "ks": ks, "ks_na": na, "short_lists": short}
             if args.entity_text == "mention":   # entities whose shown text lost an expansion
                 cnt["expansion_dropped"] = sum(e["text"] != state[e["r"]["entity_id"]] for e in entities)
             if notes:
                 cnt["notes"] = len({e["note_id"] for e in entities})
-                # the mention ends past the cut: the LLM does not see it in the note it is shown
-                cnt["mention_past_cut"] = sum(e["end"] > args.max_note_chars for e in entities)
+                if args.note == "first":   # the mention ends past the cut: the LLM does not see it in the note it is shown
+                    cnt["mention_past_cut"] = sum(e["end"] > args.max_note_chars for e in entities)
                 # note_text[start:end] is not the entity text (the DM's input starts with the entity text)
                 cnt["span_mismatch"] = sum(not squash(e["text"]).startswith(
                     squash(e["note_text"][e["start"]:e["end"]]) or "\0") for e in entities)
+            if args.note == "window" and entities:
+                lens = sorted(len(e["excerpt"]) for e in entities)
+                cnt["window_chars_min_median_max"] = [lens[0], lens[len(lens) // 2], lens[-1]]
+                cnt["windows_clipped_at_note_start"] = sum(excerpts[e["r"]["entity_id"]][1] for e in entities)
+                cnt["windows_clipped_at_note_end"] = sum(excerpts[e["r"]["entity_id"]][2] for e in entities)
+            for e in entities:   # in window mode the picker reads the excerpt alone, never the whole note
+                if e["excerpt"] is not None:
+                    e["note_text"] = ""
             counts.append(cnt)
             if not entities:
                 continue
@@ -296,7 +378,8 @@ def main():
                                                       "entities": []})["entities"].append({
                         "entity_id": e["r"]["entity_id"], "entity_text": e["text"],
                         "start": e["start"], "end": e["end"], "ground_truth_code": e["r"]["gt_code"],
-                        "rag_outputs": {f"top_{pool}": {"candidate_codes": e["retr_order"]}}})
+                        "rag_outputs": {f"top_{pool}": {"candidate_codes": e["retr_order"]}},
+                        **({"note_excerpt": e["excerpt"]} if e["excerpt"] is not None else {})})
                 doc = {"code_descriptions": {c: desc[c] for e in entities for c in e["dm_order"]},
                        "patient_notes": list(by_note.values())}
                 files[f"native/{name}.input.json"] = json.dumps(doc, ensure_ascii=False, indent=1)
@@ -310,15 +393,19 @@ def main():
                     "entity_id": e["r"]["entity_id"], "source": source, "dm": dm, "note_id": e["note_id"],
                     "start": e["start"], "end": e["end"], "entity_text": e["text"],
                     "note_text": e["note_text"], "ground_truth_code": e["r"]["gt_code"],
+                    **({"note_excerpt": e["excerpt"]} if e["excerpt"] is not None else {}),
                     "candidates": [{"code": c, "description": desc[c]} for c in e["dm_order"]]},
                     ensure_ascii=False) + "\n" for e in entities)
                 picker_paths = {"input": f"../requests/{name}.jsonl"}
+            # window mode: the picker's note cut (max_note_chars) is the longest excerpt, so it never shortens one
+            note_cut = args.max_note_chars if args.note != "window" else max(len(e["excerpt"]) for e in entities)
             for k in ks:
                 cfg = {"picker": {"format": args.format, **picker_paths,
                                   "output": f"../predictions/{name}__k{k}.jsonl",
                                   "run": f"k{k}", "model_key": "llm", "candidate_pool": pool},
-                       "rag": {"runs": {f"k{k}": {"k": k, "max_note_chars": args.max_note_chars,
-                                                   "use_note": args.note != "none"}},
+                       "rag": {"runs": {f"k{k}": {"k": k, "max_note_chars": note_cut,
+                                                   "use_note": args.note != "none",
+                                                   **({"note_window": args.note_window} if args.note == "window" else {})}},
                                "models": {"llm": {"backend": "transformers", "model_name": settings["llm_model"],
                                                   "device": "auto", "max_new_tokens": args.max_new_tokens,
                                                   "stop_tokens": args.stop_tokens}}}}
@@ -333,6 +420,7 @@ def main():
     (out / "predictions").mkdir(exist_ok=True)
     (out / "truth.jsonl").write_text("".join(json.dumps(t) + "\n" for t in truth), encoding="utf8")
     lh_core.write_json_atomic(meta_path, {"settings": settings, "counts": counts, "longest_dm_list": longest,
+                                          **({"dm_window_parity": parity} if parity else {}),
                                           "built": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
 
     print(f"built {out} ({args.format} format, note: {args.note}, " + (
@@ -346,13 +434,22 @@ def main():
         print(f"  {c['source']:<16} {c['dm']:<13} {c['entities']:>8} {c['skipped_no_dm_result']:>12}  "
               f"{','.join(map(str, c['ks'])) or '-':<10} {('(' + ','.join(map(str, c['ks_na'])) + ')') if c['ks_na'] else '':<8} "
               + " ".join(f"k{k}:{n}" for k, n in c["short_lists"].items()))
-    if notes:
+    if args.note == "first":
         print(f"  notes from {args.notes} (note link from {link_from}); the LLM sees each note's first "
               f"{args.max_note_chars} characters")
         for c in counts:
             print(f"  {c['source']:<16} {c['dm']:<13} {c.get('notes', 0):>5} notes  mention past the cut: "
                   f"{c.get('mention_past_cut', 0)}/{c['entities']}  span does not match the entity text: "
                   f"{c.get('span_mismatch', 0)}")
+    elif args.note == "window":
+        print(f"  notes from {args.notes} (note link from {link_from}); the LLM sees {args.note_window} characters "
+              f"each side of the mention. DM window check: {parity}")
+        for c in counts:
+            if c["entities"]:
+                print(f"  {c['source']:<16} {c['dm']:<13} {c.get('notes', 0):>5} notes  excerpt characters "
+                      f"min/median/max {'/'.join(map(str, c['window_chars_min_median_max']))}  clipped at the note's "
+                      f"start/end: {c['windows_clipped_at_note_start']}/{c['windows_clipped_at_note_end']}  span does "
+                      f"not match the entity text: {c.get('span_mismatch', 0)}")
     print(f"  {sum(1 for f in files if f.startswith('configs/'))} picker configs in {out / 'configs'}")
 
 
