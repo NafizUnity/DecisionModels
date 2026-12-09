@@ -4,17 +4,19 @@
   python3 cihi_rules.py --english .../English.json --index $INDEX --out-dir DIR [--all-dropped]
 
 Rows: ICD-10-CA rows at code, sub-category or category level, and rows without a level (block and chapter rows are
-skipped: the same text for every code inside cannot tell codes apart). Each direction is cut into units: one sentence,
-or a lead-in ("... assign") with the bullet lines that complete it. A unit is
-  dropped  when it is about sequencing, the main diagnosis (MRDx), diagnosis typing, CCI/interventions, optional codes,
-           or asking the physician; or when it does not choose a code (no assign/select/classify/use with a named
-           code, "the code for/indicating ...", "only when", "cannot be assumed", "do not assign")
-  kept     otherwise
-Labels (DAD, NACRS, DAD/NACRS, Note, Exception) and "Refer to the coding standard ..." lines are removed. Text
-repairs (dashes lost in the export, e.g. "E10E14" -> "E10–E14"; '"' bullets -> "-") are listed in the review.
-A kept unit is attached to the index codes its row's identifier covers; when the unit names codes inside that scope
-(e.g. "assign J18.9" in a J18 row), only to those. A single code it names outside the scope (e.g. "classify ... to
-O24.8" in an E11 row) also gets it. The same unit from several rows is kept once per code.
+skipped: the same text for every code inside cannot tell codes apart). Text repairs come first: Windows-1252
+characters exported as C1 control characters (en dash, quotes, bullets) are decoded, dashes lost between codes are
+restored ("E10E14" -> "E10–E14"); all are listed in the review. Each paragraph of a direction is one rule candidate;
+its labels (DAD, NACRS, Note, Exception, "Refer to the coding standard ...") are removed, and its sentences (a lead-in
+with its bullet lines counts as one) are dropped when about
+  an additional code ("assign an additional code", "also assign"), significance ("regardless of significance"),
+  sequencing, the main diagnosis (MRDx), diagnosis typing, CCI/interventions, optional codes, or asking the physician.
+What remains is kept as one rule when it chooses a code (assign/select/classify/use with a named code, "the code
+for/indicating/from ...", "only when", "cannot be assumed", "do not assign/use"); otherwise it is dropped as "does
+not choose a code". "Effective <date>:" prefixes are removed and kept as the rule's 'effective' field (newer rules may
+not match how older references were coded). A rule that names codes is attached to those index codes (a category
+named attaches to its codes); one that names none, to the codes its row's identifier covers. The same rule from
+several rows is kept once per code.
 Writes DIR/cihi_rules.jsonl (one line per code: code, description, rules with their source rows) and
 DIR/cihi_rules_review.md (kept rules with the codes they attach to; dropped units by reason). DIR must not already
 hold these files. Rule text is CIHI's (no patient data). Standard library only.
@@ -41,7 +43,10 @@ CHAPTER_GAP = re.compile(r"(Chapter [IVXL]+)\s{2,}")
 NAMED = re.compile(r"(?<![A-Z0-9])([A-Z]\d{2}(?:\.\d{1,3})?)(?:\*|†)?(?:\s*[–-]\s*([A-Z]\d{2}(?:\.\d{1,3})?))?")
 VERB = re.compile(r"\b(assign|select|classify|use)\b", re.I)
 CHOICE = re.compile(r"\bthe code (for|indicating|from)\b|\bonly when\b|\bcannot be assumed\b|\bdo not (assign|use)\b", re.I)
+LEAD = re.compile(r"^(?:(?:DAD|NACRS|DAD/NACRS)\s*[-–]\s*)?(?:Effective ([A-Z][a-z]+ \d{1,2}, \d{4})\s*:\s*)?")
 NOISE = [  # (reason, pattern), checked in this order
+    ("additional code", re.compile(r"\badditional code\b|\balso assign\b|use additional code", re.I)),
+    ("reporting requirement", re.compile(r"regardless of significance", re.I)),
     ("sequencing", re.compile(r"\bsequenc", re.I)),
     ("main diagnosis (MRDx)", re.compile(r"\bMRDx\b|most responsible|main problem|major reason for (hospitali[sz]ation|admission)", re.I)),
     ("diagnosis typing", re.compile(r"diagnosis typ|significant diagnosis|\bother problem\b|\bcomorbid|\btype \(\d\)", re.I)),
@@ -55,6 +60,12 @@ def clean(text):
     """Repaired text and the repairs made."""
     repairs = []
 
+    def c1(m):   # a Windows-1252 character (en dash, quotes, bullet) exported as a C1 control character
+        ch = bytes([ord(m.group(0))]).decode("cp1252", errors="replace")
+        repairs.append(f"U+{ord(m.group(0)):04X} -> {ch!r}")
+        return ch
+    text = re.sub(r"[\u0080-\u009f]", c1, text)
+
     def glue(m):
         repairs.append(f"{m.group(0)} -> {m.group(1)}–{m.group(2)}")
         return f"{m.group(1)}–{m.group(2)}"
@@ -67,38 +78,42 @@ def clean(text):
     return text, repairs
 
 
-def units_of(text):
-    """The direction cut into units (sentences; bullet lines join the unit they complete)."""
+def paragraphs_of(text):
+    """The direction's paragraphs, each cut into parts (sentences; bullet lines join the part they complete)."""
+    return [p for p in (parts_of(para) for para in re.split(r"\n\s*\n", text)) if p]
+
+
+def parts_of(para):
+    """A paragraph cut into parts; label lines and "Refer to the coding standard" lines removed."""
     units = []
-    for para in re.split(r"\n\s*\n", text):
-        lines = [ln.rstrip() for ln in para.split("\n") if ln.strip()]
+    lines = [ln.rstrip() for ln in para.split("\n") if ln.strip()]
+    heading = None
+    for i, ln in enumerate(lines):
+        s = ln.strip()
+        if s.lower().rstrip(":") in LABELS:
+            continue
+        if s.lower().startswith("refer to the coding standard"):
+            continue
+        if BULLET.match(ln):
+            item = "- " + BULLET.sub("", ln).strip()
+            prev = units[-1] if units else ""
+            if units and (prev.endswith((":", ";", ",")) or re.search(r"\b(and|or|assign|of)$", prev)
+                          or not re.search(r"[.!?)]$", prev)):
+                units[-1] = f"{prev} {item}"
+            else:
+                units.append(item)
+            continue
+        nxt = lines[i + 1].strip() if i + 1 < len(lines) else ""
+        if len(s) < 60 and not re.search(r"[.:;,]$", s) and nxt and not VERB.search(s):   # a sub-heading
+            heading = s
+            continue
+        for k, sent in enumerate(re.split(r"(?<=[.])\s+(?=[A-Z])", s)):
+            if k > 0 and re.match(r"(It|This|These|They|Such)\b", sent):   # continues the sentence before
+                units[-1] = f"{units[-1]} {sent}"
+            else:
+                units.append(f"{heading}: {sent}" if heading and k == 0 else sent)
         heading = None
-        for i, ln in enumerate(lines):
-            s = ln.strip()
-            if s.lower().rstrip(":") in LABELS:
-                continue
-            if s.lower().startswith("refer to the coding standard"):
-                continue
-            if BULLET.match(ln):
-                item = "- " + BULLET.sub("", ln).strip()
-                prev = units[-1] if units else ""
-                if units and (prev.endswith((":", ";", ",")) or re.search(r"\b(and|or|assign|of)$", prev)
-                              or not re.search(r"[.!?)]$", prev)):
-                    units[-1] = f"{prev} {item}"
-                else:
-                    units.append(item)
-                continue
-            nxt = lines[i + 1].strip() if i + 1 < len(lines) else ""
-            if len(s) < 60 and not re.search(r"[.:;,]$", s) and nxt and not VERB.search(s):   # a sub-heading
-                heading = s
-                continue
-            for k, sent in enumerate(re.split(r"(?<=[.])\s+(?=[A-Z])", s)):
-                if k > 0 and re.match(r"(It|This|These|They|Such)\b", sent):   # continues the sentence before
-                    units[-1] = f"{units[-1]} {sent}"
-                else:
-                    units.append(f"{heading}: {sent}" if heading and k == 0 else sent)
-            heading = None
-    return [re.sub(r"^- ", "", " ".join(u.split())) for u in units if u.strip()]
+    return [" ".join(u.split()) for u in units if u.strip()]
 
 
 def named_codes(unit):
@@ -106,15 +121,15 @@ def named_codes(unit):
     return {plain(m.group(1)) for m in NAMED.finditer(unit) if not m.group(2)}
 
 
-def judge(unit):
+def noise(part):
     for reason, pat in NOISE:
-        if pat.search(unit):
+        if pat.search(part):
             return reason
-    if VERB.search(unit) and (named_codes(unit) or CHOICE.search(unit)):
-        return None
-    if CHOICE.search(unit):
-        return None
-    return "does not choose a code"
+    return None
+
+
+def chooses(text):
+    return bool(CHOICE.search(text) or (VERB.search(text) and named_codes(text)))
 
 
 def main():
@@ -177,19 +192,31 @@ def main():
         title = " ".join(str(cells.get(col["title"], "")).split())
         text, rep = clean(str(cells.get(col["direction"], "")))
         repairs += [f"row {row}: {r}" for r in rep]
-        for u in units_of(text):
-            reason = judge(u)
-            if reason:
-                dropped[reason].setdefault(u, []).append(row)
+        for parts in paragraphs_of(text):
+            effective, keep = None, []
+            for part in parts:
+                m = LEAD.match(part)
+                effective = effective or m.group(1)
+                part = part[m.end():].strip()
+                if not part:
+                    continue
+                reason = noise(part)
+                if reason:
+                    dropped[reason].setdefault(re.sub(r"^- ", "", part), []).append(row)
+                else:
+                    keep.append(part)
+            u = re.sub(r"^- ", "", " ".join(keep))
+            if not u:
+                continue
+            if not chooses(u):
+                dropped["does not choose a code"].setdefault(u, []).append(row)
                 continue
             names = named_codes(u)
-            inside = sorted({p for n in names for p in scope if p.startswith(n)})
-            outside = sorted({p for n in names if not any(s.startswith(n) for s in scope) for p in by_plain if p == n})
-            if inside:   # the unit names codes of its row's scope: only those (plus codes it names elsewhere)
-                codes, how = inside + outside, "named"
-            else:        # the row's whole scope, plus a code the unit names elsewhere (e.g. "classify ... to O24.8")
-                codes, how = scope + outside, "scope" + ("+named" if outside else "")
-            k = kept.setdefault(u, {"rows": [], "titles": [], "identifiers": [], "levels": [], "codes": set(), "how": set()})
+            named = sorted({p for n in names for p in all_plain if p.startswith(n)})
+            # a rule that names codes goes to those codes; one that names none, to its row's whole scope
+            codes, how = (named, "named") if named else (scope, "scope")
+            k = kept.setdefault(u, {"rows": [], "titles": [], "identifiers": [], "levels": [], "codes": set(), "how": set(),
+                                    "effective": effective})
             for key, val in (("rows", row), ("titles", title), ("identifiers", ident), ("levels", level or "(none)")):
                 if val not in k[key]:
                     k[key].append(val)
@@ -201,7 +228,8 @@ def main():
         for p in k["codes"]:
             for c in by_plain[p]:
                 per_code[c].append({"text": u, "rows": k["rows"], "titles": k["titles"], "identifiers": k["identifiers"],
-                                    "levels": k["levels"], "attached_by": "/".join(sorted(k["how"]))})
+                                    "levels": k["levels"], "attached_by": "/".join(sorted(k["how"])),
+                                    "effective": k["effective"]})
     out.mkdir(parents=True, exist_ok=True)
     with open(out / "cihi_rules.jsonl", "w", encoding="utf8") as fh:
         for c in sorted(per_code):
@@ -217,13 +245,15 @@ def main():
           f"| distinct units kept | {len(kept)} |",
           f"| distinct units dropped | {n_drop} ({'; '.join(f'{r} {len(v)}' for r, v in sorted(dropped.items(), key=lambda x: -len(x[1])))}) |",
           f"| codes with at least one rule | {len(per_code)} |",
+          f"| rules with an effective date | {sum(1 for k in kept.values() if k['effective'])} |",
           f"| identifiers covering no index code | {len(empty_scope)} |",
           f"| text repairs | {len(repairs)} |", ""]
     md.append("## Kept rules (each with the codes it attaches to)\n")
     for i, (u, k) in enumerate(sorted(kept.items(), key=lambda x: (x[1]["identifiers"][0], x[0])), 1):
         codes = sorted(k["codes"])
         shown = ", ".join(codes[:15]) + (f", ... ({len(codes)} codes)" if len(codes) > 15 else "")
-        md.append(f"**{i}.** {u}  \n*rows {', '.join(map(str, k['rows']))}; {'; '.join(k['titles'])}; identifier "
+        eff = f" **[effective {k['effective']}]**" if k["effective"] else ""
+        md.append(f"**{i}.**{eff} {u}  \n*rows {', '.join(map(str, k['rows']))}; {'; '.join(k['titles'])}; identifier "
                   f"{', '.join(k['identifiers'])} ({', '.join(k['levels'])}); attached by {'/'.join(sorted(k['how']))} "
                   f"to {shown or 'no index code'}*\n")
     md.append("## Dropped units, by reason\n")
