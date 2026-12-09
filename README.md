@@ -294,6 +294,9 @@ reference or the picked code, and how many could be told apart by those directio
 `cihi_rules.py --english <English.json> --index $INDEX --out-dir <dir>` extracts the code-choice sentences of those
 directions (drops sequencing, MRDx, diagnosis typing, CCI, optional codes, physician queries and non-choices),
 repairs dashes lost in the export, and writes one jsonl line per index code with its rules, plus a review md.
+`cihi_rules_check.py --dm-run <stage-1 run> --rules <cihi_rules.jsonl>` (read-only, before any run with rules) counts
+the requests that would get a rules block (whole list / retriever top 20) and its size, the stage-1 errors whose
+reference and pick are covered by different rules, and right picks a rule could mislead; dated rules are left out.
 
     python3 dm_compare.py --base $RUN1 --other $RUN1:MEDDECIDER31 --other $RESULTS_DIR/hB_sib2:DREX
 
