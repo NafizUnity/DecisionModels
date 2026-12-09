@@ -37,7 +37,7 @@ from hier_build import stop  # noqa: E402
 
 DIRECTION = "Canadian Coding Standard Direction"
 LABELS = {"dad", "nacrs", "dad/nacrs", "dad / nacrs", "note", "exception"}
-BULLET = re.compile(r'^\s*["“”•●▪◦·\-–]\s+')
+BULLET = re.compile(r'^\s*["“”•●▪◦·\-–−]\s+')
 GLUED = re.compile(r"(?<![A-Z0-9.])([A-Z]\d{2}(?:\.\d+)?\*?)([A-Z]\d{2}(?:\.\d+)?)(?![0-9])")
 CHAPTER_GAP = re.compile(r"(Chapter [IVXL]+)\s{2,}")
 NAMED = re.compile(r"(?<![A-Z0-9])([A-Z]\d{2}(?:\.\d{1,3})?)(?:\*|†)?(?:\s*[–-]\s*([A-Z]\d{2}(?:\.\d{1,3})?))?")
@@ -104,7 +104,8 @@ def parts_of(para):
                 units.append(item)
             continue
         nxt = lines[i + 1].strip() if i + 1 < len(lines) else ""
-        if len(s) < 60 and not re.search(r"[.:;,]$", s) and nxt and not VERB.search(s):   # a sub-heading
+        if (len(s) < 60 and not re.search(r"[.:;,]$", s) and nxt and not VERB.search(s)
+                and not BULLET.match(lines[i + 1])):   # a sub-heading (a short line before bullets is a lead-in)
             heading = s
             continue
         for k, sent in enumerate(re.split(r"(?<=[.])\s+(?=[A-Z])", s)):
