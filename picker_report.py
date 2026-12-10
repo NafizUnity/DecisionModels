@@ -103,7 +103,8 @@ def main():
                        fixed=sum(right[e] and ents[e]["dm_rank"] != 1 for e in ents),
                        broke=sum(not right[e] and ents[e]["dm_rank"] == 1 for e in ents),
                        no_answer=sum(p["status"] == "no_answer" for p in preds.values()),
-                       not_in_list=sum(p["status"] == "not_in_list" for p in preds.values()))
+                       not_in_list=sum(p["status"] == "not_in_list" for p in preds.values()),
+                       with_standards=sum((p.get("n_standards") or 0) > 0 for p in preds.values()))
             row["delta"] = row["llm_top1"] - dm1
             rows.append(row)
 
@@ -129,6 +130,11 @@ def main():
     notes = [f"LLM: {llm}; DM run: {s['dm_run']} (DM order from the {s['order']} requests); format {s['format']}; note: {note}; "
              f"stop tokens: {s['stop_tokens']}; entity text: {s.get('entity_text', 'expanded')}; "
              f"max_new_tokens: {s['max_new_tokens']}; prompt: {s.get('prompt', 'original')}" + (f"; SMOKE: first {s['limit']} entities only" if s["limit"] else "")]
+    if s.get("standards"):
+        notes.append(f"CIHI standards: {s['standards']} (levels {','.join(s['standards_levels'])}, block up to "
+                     f"{s['standards_max_chars']} characters); entities shown at least one direction: " + ", ".join(
+                         f"{r['source']}/{r['dm']}/k{r['k']}: {r['with_standards']}/{r['entities']}"
+                         for r in rows if r.get("status") == "ok"))
     if s.get("candidates") == "retriever":
         notes.append("Candidates: the retriever's own top K in retriever order (no DM). In the RETRIEVER rows the dm_* "
                      "columns describe the retriever: dm_hit@K = the retriever's recall@K, dm_top1 = its first code")

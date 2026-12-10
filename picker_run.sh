@@ -19,6 +19,7 @@
 #            --max-new-tokens N (default 512; the RAG pipeline's picker used 8192)
 #            --batch-size N (entities per generate call; default 1)
 #            --prompt v2 (llm_picker.py's SYSTEM_PROMPT_V2; needs --note first/window; default original)
+#            --standards FILE (CIHI directions for the shown codes, from cihi_standards.py)  --standards-levels L
 #            --limit N (first N entities: smoke test)  --name NAME (picker folder under PICKER_RESULTS_DIR, or a full path)
 #            --gpu N  --conf FILE  --foreground  --report-only  --validate-only (build and check, no model)
 #
@@ -29,7 +30,7 @@
 set -Eeuo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONF="$HERE/picker.conf"; DM_RUN=""; DMS="DREX MEDDECIDER31"; SOURCES_ARG=""; KS_ARG="3,5,10,20"; FORMAT="native"
-NOTE="none"; NOTE_CHARS=4000; NOTE_CHARS_SET=0; NOTE_WIN=""; CANDIDATES="dm"; DMS_SET=0; STOP_TOKENS="generation_config"; ENTITY_TEXT="expanded"; MAX_NEW=512; PROMPT="original"; LIMIT=""; NAME=""; GPU_ARG=""; FOREGROUND=0; REPORT_ONLY=0; VALIDATE_ONLY=0; BATCH=1
+NOTE="none"; NOTE_CHARS=4000; NOTE_CHARS_SET=0; NOTE_WIN=""; CANDIDATES="dm"; DMS_SET=0; STOP_TOKENS="generation_config"; ENTITY_TEXT="expanded"; MAX_NEW=512; PROMPT="original"; STANDARDS=""; STD_LEVELS="code,subcategory,category"; LIMIT=""; NAME=""; GPU_ARG=""; FOREGROUND=0; REPORT_ONLY=0; VALIDATE_ONLY=0; BATCH=1
 while [ $# -gt 0 ]; do
     case "$1" in
         --dm-run) DM_RUN="${2:?--dm-run needs a folder}"; shift 2 ;;
@@ -44,6 +45,8 @@ while [ $# -gt 0 ]; do
         --stop-tokens) STOP_TOKENS="${2:?--stop-tokens needs generation_config or tokenizer_eos}"; shift 2 ;;
         --entity-text) ENTITY_TEXT="${2:?--entity-text needs expanded or mention}"; shift 2 ;;
         --max-new-tokens) MAX_NEW="${2:?--max-new-tokens needs a number}"; shift 2 ;;
+        --standards) STANDARDS="${2:?--standards needs a file}"; shift 2 ;;
+        --standards-levels) STD_LEVELS="${2:?--standards-levels needs a list}"; shift 2 ;;
         --prompt) PROMPT="${2:?--prompt needs original or v2}"; shift 2 ;;
         --limit) LIMIT="${2:?--limit needs a number}"; shift 2 ;;
         --batch-size) BATCH="${2:?--batch-size needs a number}"; shift 2 ;;
@@ -53,7 +56,7 @@ while [ $# -gt 0 ]; do
         --foreground) FOREGROUND=1; shift ;;
         --report-only) REPORT_ONLY=1; shift ;;
         --validate-only) VALIDATE_ONLY=1; shift ;;
-        -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,29p' "$0"; exit 0 ;;
         *) echo "unknown option: $1 (see --help)"; exit 2 ;;
     esac
 done
@@ -118,7 +121,7 @@ cd "$HERE"
 case "$DM_RUN" in /*) DM_DIR="$DM_RUN" ;; *) DM_DIR="$DM_RESULTS_DIR/$DM_RUN" ;; esac
 [ -f "$DM_DIR/requests.jsonl" ] || stop "$DM_DIR has no requests.jsonl (is --dm-run a DM run folder?)"
 if [ -z "$NAME" ]; then
-    NAME="$(basename "$DM_DIR")__llm$([ "$CANDIDATES" = retriever ] && echo _retriever || true)$([ "$STOP_TOKENS" = tokenizer_eos ] && echo _tokeos || true)$([ "$ENTITY_TEXT" = mention ] && echo _mention || true)$([ "$MAX_NEW" != 512 ] && echo "_mnt$MAX_NEW" || true)$([ "$NOTE" = first ] && echo "_note$NOTE_CHARS" || true)$([ "$NOTE" = window ] && echo "_notewin$NOTE_WIN" || true)$([ "$FORMAT" = requests ] && echo _requests || true)$([ "$PROMPT" != original ] && echo "_prompt$PROMPT" || true)$([ -n "$LIMIT" ] && echo "_smoke$LIMIT" || true)"
+    NAME="$(basename "$DM_DIR")__llm$([ "$CANDIDATES" = retriever ] && echo _retriever || true)$([ "$STOP_TOKENS" = tokenizer_eos ] && echo _tokeos || true)$([ "$ENTITY_TEXT" = mention ] && echo _mention || true)$([ "$MAX_NEW" != 512 ] && echo "_mnt$MAX_NEW" || true)$([ "$NOTE" = first ] && echo "_note$NOTE_CHARS" || true)$([ "$NOTE" = window ] && echo "_notewin$NOTE_WIN" || true)$([ "$FORMAT" = requests ] && echo _requests || true)$([ "$PROMPT" != original ] && echo "_prompt$PROMPT" || true)$([ -n "$STANDARDS" ] && echo _cihi || true)$([ -n "$LIMIT" ] && echo "_smoke$LIMIT" || true)"
 fi
 case "$NAME" in /*) OUT="$NAME" ;; *) OUT="$PICKER_RESULTS_DIR/$NAME" ;; esac
 
@@ -128,7 +131,7 @@ if [ "$REPORT_ONLY" = 1 ]; then
 fi
 
 # ---- stage 1 (this terminal): build and validate -----------------------------------------------------------------------
-say "DM run $DM_DIR | DMs $DMS | sources ${SOURCES_ARG:-all} | K $KS_ARG | format $FORMAT | note: $(case "$NOTE" in none) echo none ;; first) echo "first $NOTE_CHARS chars" ;; window) echo "$NOTE_WIN chars each side of the mention" ;; esac) | entity text $ENTITY_TEXT | max_new_tokens $MAX_NEW | prompt $PROMPT | GPU $GPU"
+say "DM run $DM_DIR | DMs $DMS | sources ${SOURCES_ARG:-all} | K $KS_ARG | format $FORMAT | note: $(case "$NOTE" in none) echo none ;; first) echo "first $NOTE_CHARS chars" ;; window) echo "$NOTE_WIN chars each side of the mention" ;; esac) | entity text $ENTITY_TEXT | max_new_tokens $MAX_NEW | prompt $PROMPT | CIHI standards ${STANDARDS:-none} | GPU $GPU"
 build=("$PY" picker_build.py --dm-run "$DM_DIR" --out "$OUT" --llm-model "$LLM_MODEL" --candidates "$CANDIDATES" --ks "$KS_ARG"
        --format "$FORMAT" --stop-tokens "$STOP_TOKENS" --note "$NOTE"
        --entity-text "$ENTITY_TEXT" --max-new-tokens "$MAX_NEW" --prompt "$PROMPT")
@@ -138,6 +141,7 @@ build=("$PY" picker_build.py --dm-run "$DM_DIR" --out "$OUT" --llm-model "$LLM_M
 [ "$CANDIDATES" = dm ] && build+=(--dms "$DMS")
 [ -n "$SOURCES_ARG" ] && build+=(--sources "$SOURCES_ARG")
 [ -n "$LIMIT" ] && build+=(--limit "$LIMIT")
+[ -n "$STANDARDS" ] && build+=(--standards "$STANDARDS" --standards-levels "$STD_LEVELS")
 "${build[@]}" || stop "build failed (see above)"
 mapfile -t CONFIGS < <(ls "$OUT"/configs/*.yaml 2>/dev/null)
 [ "${#CONFIGS[@]}" -gt 0 ] || stop "the build wrote no picker configs"

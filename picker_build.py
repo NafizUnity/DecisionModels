@@ -148,6 +148,13 @@ def main():
                     help="expanded: the DM's input, entity_text (expanded: query_text) (default); mention: entity_text "
                          "only, as written in the fused ranking file")
     ap.add_argument("--max-new-tokens", type=int, default=512)
+    ap.add_argument("--standards", default=None,
+                    help="CIHI standards JSONL (cihi_standards.py): the directions covering the shown codes follow the "
+                         "candidate list (llm_picker.py's standards block and rule 6)")
+    ap.add_argument("--standards-levels", default="code,subcategory,category",
+                    help="direction levels shown (default code,subcategory,category; also block, chapter)")
+    ap.add_argument("--standards-max-chars", type=int, default=6000,
+                    help="the standards block's character budget (default 6000; most specific directions first)")
     ap.add_argument("--prompt", default="original", choices=("original", "v2"),
                     help="original: the colleague's prompt (default); v2: llm_picker.py's SYSTEM_PROMPT_V2 (needs --note "
                          "first/window and DM candidates)")
@@ -193,6 +200,15 @@ def main():
         sys.exit("STOPPED: --max-note-chars must be 1 or more")
     if args.max_new_tokens < 1:
         sys.exit("STOPPED: --max-new-tokens must be 1 or more")
+    std_levels = [x for x in args.standards_levels.replace(" ", ",").split(",") if x]
+    if args.standards:
+        if not Path(args.standards).is_file():
+            sys.exit(f"STOPPED: --standards {args.standards} not found")
+        bad = sorted(set(std_levels) - {"code", "subcategory", "category", "block", "chapter"})
+        if bad or not std_levels:
+            sys.exit(f"STOPPED: --standards-levels {args.standards_levels!r}: choose from code subcategory category block chapter")
+        if args.standards_max_chars < 1:
+            sys.exit("STOPPED: --standards-max-chars must be 1 or more")
     if args.prompt == "v2" and (args.note == "none" or args.candidates != "dm"):
         sys.exit("STOPPED: --prompt v2 needs the note (--note first/window) and DM candidates (it tells the LLM the "
                  "list is ranked by a coding model)")
@@ -322,6 +338,9 @@ def main():
         settings["entity_text"] = args.entity_text
     if args.prompt != "original":   # likewise
         settings["prompt"] = args.prompt
+    if args.standards:   # likewise
+        settings.update(standards=str(Path(args.standards).resolve()), standards_sha256=sha256(args.standards),
+                        standards_levels=std_levels, standards_max_chars=args.standards_max_chars)
     if args.note != "none":   # added only with notes, so no-note folders built before this keep matching
         settings.update(notes=str(Path(args.notes).resolve()), notes_sha256=sha256(args.notes), note_link_from=link_from)
     if args.note == "window":   # likewise
@@ -433,11 +452,15 @@ def main():
             note_cut = args.max_note_chars if args.note != "window" else max(len(e["excerpt"]) for e in entities)
             for k in ks:
                 cfg = {"picker": {"format": args.format, **picker_paths,
+                                  **({"standards": settings["standards"]} if args.standards else {}),
                                   "output": f"../predictions/{name}__k{k}.jsonl",
                                   "run": f"k{k}", "model_key": "llm", "candidate_pool": pool},
                        "rag": {"runs": {f"k{k}": {"k": k, "max_note_chars": note_cut,
                                                    "use_note": args.note != "none",
                                                    **({"prompt": args.prompt} if args.prompt != "original" else {}),
+                                                   **({"coding_standards": {"levels": std_levels,
+                                                                            "max_chars": args.standards_max_chars}}
+                                                      if args.standards else {}),
                                                    **({"note_window": args.note_window} if args.note == "window" else {})}},
                                "models": {"llm": {"backend": "transformers", "model_name": settings["llm_model"],
                                                   "device": "auto", "max_new_tokens": args.max_new_tokens,
@@ -462,7 +485,8 @@ def main():
         else f"DM order from the {args.order} requests)"))
     print("  entity text: " + ("the DM's input, entity_text (expanded: query_text) when they differ" if
           args.entity_text == "expanded" else f"the mention alone (entity_text); {n_expanded} of {len(keep)} entities "
-          "lose an expansion") + f"; max_new_tokens {args.max_new_tokens}; prompt {args.prompt}")
+          "lose an expansion") + f"; max_new_tokens {args.max_new_tokens}; prompt {args.prompt}"
+          + (f"; CIHI standards {args.standards} ({','.join(std_levels)}; {args.standards_max_chars} chars)" if args.standards else ""))
     if desc_check:
         print(f"  NOTE: {desc_check}")
     print(f"  {'source':<16} {'DM':<13} {'entities':>8} {'no DM result':>12}  K built (N/A)       short lists (< K)")
