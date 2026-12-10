@@ -123,7 +123,10 @@ def main():
     text.insert(1, "  ".join("-" * w for w in widths))
     note = ("none" if s["note"] == "none" else f"the first {s['max_note_chars']} characters of each entity's note"
             if s["note"] == "first" else f"{s['note_window']} characters each side of the mention (the DM's note-window cut)")
-    notes = [f"DM run: {s['dm_run']} (DM order from the {s['order']} requests); format {s['format']}; note: {note}; "
+    llm = Path(s["llm_model"])   # an HF cache snapshot folder is named by its commit: show the repo and commit instead
+    llm = (f"{llm.parent.parent.name.removeprefix('models--').replace('--', '/')} @ {llm.name[:12]}"
+           if llm.parent.name == "snapshots" else llm.name)
+    notes = [f"LLM: {llm}; DM run: {s['dm_run']} (DM order from the {s['order']} requests); format {s['format']}; note: {note}; "
              f"stop tokens: {s['stop_tokens']}; entity text: {s.get('entity_text', 'expanded')}; "
              f"max_new_tokens: {s['max_new_tokens']}" + (f"; SMOKE: first {s['limit']} entities only" if s["limit"] else "")]
     if s.get("candidates") == "retriever":

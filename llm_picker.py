@@ -20,6 +20,8 @@ RealData copy of GeminiOps/run_rag_picker.py. Changes from the uploaded file (se
     excerpt (same prompt, cut at run.max_note_chars as before) instead of its note's text, and the excerpt is part of
     the cache key. Either every entity of an input has one or none does; an excerpt longer than run.max_note_chars,
     or excerpts with run.use_note false, stop the run at validation.
+  - the transformers backend stops when the checkpoint leaves model weights unfilled (missing or of another shape);
+    transformers itself only warns and leaves them random.
 """
 
 from __future__ import annotations
@@ -317,10 +319,21 @@ class LocalLLM:
                     load_kwargs["device_map"] = "auto"
                     print("[LocalLLM] Using 4-bit quantization")
 
-        self.model = AutoModelForCausalLM.from_pretrained(
+        self.model, info = AutoModelForCausalLM.from_pretrained(
             model_name,
+            output_loading_info=True,
             **load_kwargs
         )
+        # RealData: transformers only warns when the checkpoint leaves model weights unfilled (they stay random, and the
+        # picks look plausible but are noise), e.g. a checkpoint whose config or weight names this version reads otherwise
+        missing, mismatched = list(info.get("missing_keys") or []), list(info.get("mismatched_keys") or [])
+        if missing or mismatched:
+            raise RuntimeError(f"{model_name}: the checkpoint does not fill the model ({len(missing)} weights missing, "
+                               f"{len(mismatched)} with another shape; e.g. {(sorted(missing) + mismatched)[:3]}); "
+                               "check the transformers version against the model card")
+        if info.get("unexpected_keys"):
+            print(f"[LocalLLM] {len(info['unexpected_keys'])} checkpoint weights the model does not use, "
+                  f"e.g. {sorted(info['unexpected_keys'])[:3]}")
 
         # Get actual device
         if hasattr(self.model, 'device'):

@@ -4,6 +4,9 @@
 
 # The LLM's folder (config.json, tokenizer, safetensors). On a server set up for MedDecider-31B this is the base model
 # realdata_setup.sh placed under MODELS: $MODELS/gemma-4-31b-it (google/gemma-4-31b-it @ 842da379).
+# Another Gemma 4 model works the same way, e.g. MedGemma 2 (google/medgemma-2-26B-A4B-it, Gemma 4 26B MoE, ~52 GB in
+# bf16): point LLM_MODEL at its HF cache snapshot folder, HF_CACHE/hub/models--google--medgemma-2-26B-A4B-it/snapshots/<commit>,
+# in a second conf file (picker_run.sh --conf FILE) and give its runs their own --name.
 LLM_MODEL="/path/to/models/gemma-4-31b-it"
 
 # Conda env that runs the LLM (transformers 5.22.2, torch 2.8, pyyaml, tqdm): the medical models' env.
