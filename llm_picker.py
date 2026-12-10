@@ -20,6 +20,8 @@ RealData copy of GeminiOps/run_rag_picker.py. Changes from the uploaded file (se
     excerpt (same prompt, cut at run.max_note_chars as before) instead of its note's text, and the excerpt is part of
     the cache key. Either every entity of an input has one or none does; an excerpt longer than run.max_note_chars,
     or excerpts with run.use_note false, stop the run at validation.
+  - STANDARDS_RULE (only with a CIHI standards block) says which parts of a direction to use for one mention (not
+    the MRDx, diagnosis types, sequencing or additional codes) and lets the note be read to check its conditions.
   - run.prompt: "v2" uses SYSTEM_PROMPT_V2 / USER_PROMPT_V2 (needs the note); "original" (default) keeps the prompt.
     The run cache is per run, so a v2 run never reads an original pick.
   - the transformers backend stops when the checkpoint leaves model weights unfilled (missing or of another shape);
@@ -70,11 +72,22 @@ variant over a more specific sub-code.
 5. Return ONLY the JSON object, no other text."""
 
 # Appended to SYSTEM_PROMPT only when a standards block is in the prompt.
+# RealData: CIHI directions are written for coding a whole hospital visit (of the 482 code/sub-category/category
+# directions, 44% speak of diagnosis types, 29% of additional codes, 27% of sequencing or the MRDx), while the picker
+# codes one mention. The rule says which parts to use, and lets the note be read to check a direction's conditions
+# (the original rule 2 limits the decision to the entity text). The uploaded rule was:
+#   6. Canadian Coding Standards (CIHI) for some candidates may follow the candidate list. Apply a direction only
+#   when the entity and note meet its conditions, and ignore it otherwise. The standards never add codes: you must
+#   still pick from the candidate list.
 STANDARDS_RULE = """
 6. Canadian Coding Standards (CIHI) for some candidates may follow the candidate \
-list. Apply a direction only when the entity and note meet its conditions, and \
-ignore it otherwise. The standards never add codes: you must still pick from the \
-candidate list."""
+list. They were written for coding a whole hospital visit. Use only what they say \
+about which code represents a condition (for example its timing, cause or \
+organism). Ignore what they say about the main diagnosis (MRDx), diagnosis types, \
+sequencing, and additional or optional codes: these do not decide this entity's \
+code. Apply a direction only when the entity and the note meet its conditions; you \
+may read the note to check them. The standards never add codes: you must still \
+pick from the candidate list."""
 
 USER_PROMPT = """\
 Given the following clinical note:
