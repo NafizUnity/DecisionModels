@@ -1233,34 +1233,50 @@ def applies(row: dict, code: str) -> bool:
     return row["range_lo"] <= c[:3] <= row["range_hi"]
 
 
-def standards_block(codes, rows, max_chars: int) -> tuple[str, int, int]:
-    """Render the directions that apply to any of `codes`.
-
-    Returns (block, n_included, n_dropped); block is "" when nothing applies.
-    Directions are ordered most-specific level first, then by the rank of the
-    first candidate they apply to; any that would overflow max_chars are dropped.
-    """
+def select_standards(codes, rows, max_chars: int) -> list:
+    """RealData: standards_block's choice as records, in its order: one per distinct direction that applies to any of
+    `codes` (title, level, the candidate codes it applies to, the sheet identifiers and rows behind it, its text, its
+    rendered entry, and shown: False when it would overflow max_chars). standards_block renders the shown ones."""
     hits = {}
     for code in codes:
         for r in rows:
             if not applies(r, code):
                 continue
             h = hits.setdefault(r["direction"], {"title": r["title"], "codes": [],
-                                                 "rank": LEVEL_ORDER.index(r["level"])})
+                                                 "rank": LEVEL_ORDER.index(r["level"]), "identifiers": [], "rows": []})
             h["rank"] = min(h["rank"], LEVEL_ORDER.index(r["level"]))
             if code not in h["codes"]:
                 h["codes"].append(code)
+            for key, val in (("identifiers", r.get("identifier")), ("rows", r.get("sheet_row"))):
+                if val is not None and val not in h[key]:
+                    h[key].append(val)
 
-    entries, used, dropped = [], len(HEADER), 0
+    out, used, n = [], len(HEADER), 0
     for direction, h in sorted(hits.items(), key=lambda kv: kv[1]["rank"]):
-        entry = (f"[{len(entries) + 1}] {h['title']} ({LEVEL_NAME[LEVEL_ORDER[h['rank']]]} level; "
+        entry = (f"[{n + 1}] {h['title']} ({LEVEL_NAME[LEVEL_ORDER[h['rank']]]} level; "
                  f"applies to: {', '.join(h['codes'])})\n"
                  f"{direction.strip()}")
-        if used + len(entry) > max_chars:
-            dropped += 1
-            continue
-        entries.append(entry)
-        used += len(entry) + 2
+        shown = used + len(entry) <= max_chars
+        if shown:
+            n += 1
+            used += len(entry) + 2
+        out.append({"title": h["title"], "level": LEVEL_ORDER[h["rank"]], "applies_to": h["codes"],
+                    "identifiers": h["identifiers"], "sheet_rows": h["rows"], "direction": direction.strip(),
+                    "entry": entry if shown else None, "shown": shown})
+    return out
+
+
+def standards_block(codes, rows, max_chars: int) -> tuple[str, int, int]:
+    """Render the directions that apply to any of `codes`.
+
+    Returns (block, n_included, n_dropped); block is "" when nothing applies.
+    Directions are ordered most-specific level first, then by the rank of the
+    first candidate they apply to; any that would overflow max_chars are dropped.
+    RealData: the choice is select_standards'.
+    """
+    sel = select_standards(codes, rows, max_chars)
+    entries = [d["entry"] for d in sel if d["shown"]]
+    dropped = len(sel) - len(entries)
     if not entries:
         return "", 0, dropped
     return HEADER + "\n\n".join(entries), len(entries), dropped
