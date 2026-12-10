@@ -128,7 +128,7 @@ def main():
            if llm.parent.name == "snapshots" else llm.name)
     notes = [f"LLM: {llm}; DM run: {s['dm_run']} (DM order from the {s['order']} requests); format {s['format']}; note: {note}; "
              f"stop tokens: {s['stop_tokens']}; entity text: {s.get('entity_text', 'expanded')}; "
-             f"max_new_tokens: {s['max_new_tokens']}" + (f"; SMOKE: first {s['limit']} entities only" if s["limit"] else "")]
+             f"max_new_tokens: {s['max_new_tokens']}; prompt: {s.get('prompt', 'original')}" + (f"; SMOKE: first {s['limit']} entities only" if s["limit"] else "")]
     if s.get("candidates") == "retriever":
         notes.append("Candidates: the retriever's own top K in retriever order (no DM). In the RETRIEVER rows the dm_* "
                      "columns describe the retriever: dm_hit@K = the retriever's recall@K, dm_top1 = its first code")

@@ -20,6 +20,8 @@ RealData copy of GeminiOps/run_rag_picker.py. Changes from the uploaded file (se
     excerpt (same prompt, cut at run.max_note_chars as before) instead of its note's text, and the excerpt is part of
     the cache key. Either every entity of an input has one or none does; an excerpt longer than run.max_note_chars,
     or excerpts with run.use_note false, stop the run at validation.
+  - run.prompt: "v2" uses SYSTEM_PROMPT_V2 / USER_PROMPT_V2 (needs the note); "original" (default) keeps the prompt.
+    The run cache is per run, so a v2 run never reads an original pick.
   - the transformers backend stops when the checkpoint leaves model weights unfilled (missing or of another shape);
     transformers itself only warns and leaves them random.
 """
@@ -82,6 +84,54 @@ And the entity: "{entity}"
 
 Assign one most appropriate ICD-10 code from the following candidates:
 {candidates_json}"""
+
+# RealData: run.prompt "v2" (needs the note and DM candidates). Written from the error counts of MedGemma 2 and Drex on
+# Gemini500 (picker_errors.py, 2026-12-10), as general rules with no codes from the data:
+#   the ranked-list paragraph: the LLM changed Drex's first code 240 times, right 56, Drex right 80;
+#   rule 3: R/Z picks when the reference was neither (Drex 64, LLM 85; 21 of the LLM's 80 breaks);
+#   rule 4 replaces the original rule 3 ("prefer unspecified", with examples): on specific references the LLM picked
+#   an unspecified code 95 times (Drex 44); 20 breaks were less specific; on unspecified references Drex was right
+#   0.516 (it adds detail and causes from the note), so detail must be stated for this entity.
+SYSTEM_PROMPT_V2 = """\
+You are an expert medical coder. Your task is to assign the single most \
+appropriate ICD-10-CA code to a clinical entity from the provided candidate list.
+
+The candidates are ranked by a coding model, most likely first. Its first \
+candidate is right more often than any other. Keep it unless the entity, read \
+with the note, gives a clear reason that another candidate fits better.
+
+Rules:
+1. You MUST pick exactly one code from the candidate list — do not invent codes.
+2. Code the condition the entity names. Use the note only to understand that \
+condition; do not code other conditions, causes or events from the note.
+3. Keep the kind of thing the entity names. If it names a disease or disorder, \
+pick a code for that disease or disorder, not a code for a symptom, an abnormal \
+finding, a history, a status, an observation, or a later effect of it. Pick \
+such a code only when the entity itself names a symptom, a finding, a history, \
+a status or an observation.
+4. Match the level of detail to what is documented for this entity. If the \
+entity, or the sentence of the note it appears in, states a detail that a \
+candidate carries (such as type, site, side, acuity or outcome), pick that \
+candidate. If no such detail is stated, pick the unspecified candidate. Do not \
+take details or causes from other parts of the note.
+5. Return your answer as a JSON object with exactly these keys:
+   - "Reason": a short explanation for your choice
+   - "Entity": the input entity text (unchanged)
+   - "LLM_chosen_code": the ICD-10 code you selected
+6. Return ONLY the JSON object, no other text."""
+
+STANDARDS_RULE_V2 = STANDARDS_RULE.replace("\n6. ", "\n7. ", 1)
+
+USER_PROMPT_V2 = """\
+Given the following excerpt of a clinical note:
+{note_text}
+
+And the entity: "{entity}"
+
+Assign one most appropriate ICD-10 code from the following candidates, most likely first:
+{candidates_json}"""
+
+PROMPTS = ("original", "v2")
 
 # RealData: the same prompt without the clinical-note section (run.use_note: false).
 USER_PROMPT_NO_NOTE = """\
@@ -149,8 +199,21 @@ def check_excerpts(entities, run):
         raise ValueError(f"run.max_note_chars ({run.get('max_note_chars')}) would cut a note excerpt of {longest} characters")
 
 
-def build_prompts(entity_text, candidates, note_text, max_note_chars, standards="", use_note=True):
-    """(system, user) prompts; without standards they are the baseline prompts."""
+def build_prompts(entity_text, candidates, note_text, max_note_chars, standards="", use_note=True, prompt="original"):
+    """(system, user) prompts; without standards they are the baseline prompts. RealData: prompt "v2" (with the note)."""
+    if prompt == "v2":
+        if not use_note:
+            raise ValueError("prompt v2 needs the note (run.use_note true)")
+        user_prompt = USER_PROMPT_V2.format(
+            note_text=(note_text or "")[:max_note_chars],
+            entity=entity_text,
+            candidates_json=json.dumps(candidates, indent=2),
+        )
+        if not standards:
+            return SYSTEM_PROMPT_V2, user_prompt
+        return SYSTEM_PROMPT_V2 + STANDARDS_RULE_V2, user_prompt + "\n\n" + standards
+    if prompt != "original":
+        raise ValueError(f"unknown prompt {prompt!r}; expected one of {PROMPTS}")
     if use_note:
         user_prompt = USER_PROMPT.format(
             note_text=(note_text or "")[:max_note_chars],
@@ -168,9 +231,9 @@ def build_prompts(entity_text, candidates, note_text, max_note_chars, standards=
 
 
 def call_picker(llm, entity_text, candidates, note_text, max_note_chars, max_new_tokens,
-                standards="", use_note=True):
+                standards="", use_note=True, prompt="original"):
     system_prompt, user_prompt = build_prompts(entity_text, candidates, note_text,
-                                               max_note_chars, standards, use_note)
+                                               max_note_chars, standards, use_note, prompt)
     out = llm.generate(
         user_prompt,
         system_prompt=system_prompt,
@@ -184,9 +247,9 @@ def call_picker(llm, entity_text, candidates, note_text, max_note_chars, max_new
     return {"chosen": chosen, "raw": (out or "").strip()[:2000], "status": status}
 
 
-def call_picker_batch(llm, jobs, max_note_chars, max_new_tokens, use_note=True):
+def call_picker_batch(llm, jobs, max_note_chars, max_new_tokens, use_note=True, prompt="original"):
     """RealData: call_picker for several (entity_text, candidates, note_text, standards) jobs in one generate call."""
-    prompts = [build_prompts(e, c, n, max_note_chars, s, use_note) for e, c, n, s in jobs]
+    prompts = [build_prompts(e, c, n, max_note_chars, s, use_note, prompt) for e, c, n, s in jobs]
     outs = llm.generate_batch([u for _, u in prompts], [s for s, _ in prompts], max_new_tokens=max_new_tokens)
     results = []
     for (_, candidates, _, _), out in zip(jobs, outs):
@@ -1297,12 +1360,13 @@ def run_picker(inputs, run, model, run_id, standards_path, output, llm=None):
     backend = model.get("backend", "transformers")
     k = run["k"]
     use_note = run.get("use_note", True)   # RealData: false = the prompt without the note section
+    prompt = run.get("prompt", "original")   # RealData: "v2" = SYSTEM_PROMPT_V2 / USER_PROMPT_V2
     standards = run.get("coding_standards") or {}
     std_rows = load_standards(standards_path, standards["levels"]) if standards_path and standards else []
     max_chars = standards.get("max_chars", 6000)
 
-    log.info("Run %s: %d entities, K=%d, backend=%s, model=%s, note in prompt: %s",
-             run_id, len(entities), k, backend, model["model_name"], use_note)
+    log.info("Run %s: %d entities, K=%d, backend=%s, model=%s, note in prompt: %s, prompt: %s",
+             run_id, len(entities), k, backend, model["model_name"], use_note, prompt)
     if llm is None:   # RealData: main() passes one loaded model to several runs
         llm = load_llm(backend, model["model_name"], model.get("device", "auto"),
                        model.get("load_in_8bit", False), model.get("load_in_4bit", False),
@@ -1325,7 +1389,7 @@ def run_picker(inputs, run, model, run_id, standards_path, output, llm=None):
         for i in tqdm(range(0, len(keys), batch_size), desc=f"RAG picker [{run_id}] batches of {batch_size}"):
             chunk = keys[i:i + batch_size]
             cache.update(zip(chunk, call_picker_batch(llm, [todo[kk] for kk in chunk], run["max_note_chars"],
-                                                      model["max_new_tokens"], use_note)))
+                                                      model["max_new_tokens"], use_note, prompt)))
     rows = []
     dropped = 0
     for entity in tqdm(entities, desc=f"RAG picker [{run_id}]", disable=batch_size > 1):
@@ -1340,7 +1404,7 @@ def run_picker(inputs, run, model, run_id, standards_path, output, llm=None):
             prompt_cands = [{"code": code, "description": descriptions.get(code, "")} for code in candidates]
             cache[key] = call_picker(
                 llm, entity["entity_text"], prompt_cands, note_for(entity, notes),
-                run["max_note_chars"], model["max_new_tokens"], block, use_note,
+                run["max_note_chars"], model["max_new_tokens"], block, use_note, prompt,
             )
         rows.append(prediction_row(entity, candidates, cache[key]["chosen"], n_standards,
                                    cache[key]["status"], cache[key]["raw"]))
@@ -1356,6 +1420,7 @@ def run_picker(inputs, run, model, run_id, standards_path, output, llm=None):
     output.with_name(output.name + ".meta.json").write_text(json.dumps(
         {"model": model, "k": k, "use_note": use_note, "entities": len(rows), "model_calls": len(cache),
          **({"note_window": run["note_window"]} if "note_window" in run else {}),
+         **({"prompt": prompt} if prompt != "original" else {}),
          **({"note_excerpts": True} if any(e.get("note_excerpt") is not None for e in entities) else {})},
         indent=1) + "\n",
         encoding="utf-8")
@@ -1398,6 +1463,10 @@ def load_config(config_path):
         raise ValueError(f"picker backend must be one of {BACKENDS}")
     if model.get("stop_tokens", "generation_config") not in STOP_TOKENS:
         raise ValueError(f"model.stop_tokens must be one of {STOP_TOKENS}")
+    if run.get("prompt", "original") not in PROMPTS:   # RealData
+        raise ValueError(f"run.prompt must be one of {PROMPTS}")
+    if run.get("prompt") == "v2" and not run.get("use_note", True):
+        raise ValueError("run.prompt v2 needs the note (run.use_note true)")
     batch_size = model.get("batch_size", 1)
     if type(batch_size) is not int or batch_size < 1:
         raise ValueError("model.batch_size must be a whole number of 1 or more")

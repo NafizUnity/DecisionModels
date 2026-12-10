@@ -148,6 +148,9 @@ def main():
                     help="expanded: the DM's input, entity_text (expanded: query_text) (default); mention: entity_text "
                          "only, as written in the fused ranking file")
     ap.add_argument("--max-new-tokens", type=int, default=512)
+    ap.add_argument("--prompt", default="original", choices=("original", "v2"),
+                    help="original: the colleague's prompt (default); v2: llm_picker.py's SYSTEM_PROMPT_V2 (needs --note "
+                         "first/window and DM candidates)")
     ap.add_argument("--max-note-chars", type=int, default=None,
                     help=f"with --note first: the note's first N characters (default {DEFAULT_NOTE_CHARS}); not with --note window")
     ap.add_argument("--limit", type=int, default=None, help="only the first N entities (a smoke test)")
@@ -190,6 +193,9 @@ def main():
         sys.exit("STOPPED: --max-note-chars must be 1 or more")
     if args.max_new_tokens < 1:
         sys.exit("STOPPED: --max-new-tokens must be 1 or more")
+    if args.prompt == "v2" and (args.note == "none" or args.candidates != "dm"):
+        sys.exit("STOPPED: --prompt v2 needs the note (--note first/window) and DM candidates (it tells the LLM the "
+                 "list is ranked by a coding model)")
 
     # ---- the DM run: requests, descriptions, predictions (each checked against its record) ----
     req_path = dm_run / "requests.jsonl"
@@ -314,6 +320,8 @@ def main():
         settings["candidates"] = args.candidates
     if args.entity_text != "expanded":   # likewise
         settings["entity_text"] = args.entity_text
+    if args.prompt != "original":   # likewise
+        settings["prompt"] = args.prompt
     if args.note != "none":   # added only with notes, so no-note folders built before this keep matching
         settings.update(notes=str(Path(args.notes).resolve()), notes_sha256=sha256(args.notes), note_link_from=link_from)
     if args.note == "window":   # likewise
@@ -429,6 +437,7 @@ def main():
                                   "run": f"k{k}", "model_key": "llm", "candidate_pool": pool},
                        "rag": {"runs": {f"k{k}": {"k": k, "max_note_chars": note_cut,
                                                    "use_note": args.note != "none",
+                                                   **({"prompt": args.prompt} if args.prompt != "original" else {}),
                                                    **({"note_window": args.note_window} if args.note == "window" else {})}},
                                "models": {"llm": {"backend": "transformers", "model_name": settings["llm_model"],
                                                   "device": "auto", "max_new_tokens": args.max_new_tokens,
@@ -453,7 +462,7 @@ def main():
         else f"DM order from the {args.order} requests)"))
     print("  entity text: " + ("the DM's input, entity_text (expanded: query_text) when they differ" if
           args.entity_text == "expanded" else f"the mention alone (entity_text); {n_expanded} of {len(keep)} entities "
-          "lose an expansion") + f"; max_new_tokens {args.max_new_tokens}")
+          "lose an expansion") + f"; max_new_tokens {args.max_new_tokens}; prompt {args.prompt}")
     if desc_check:
         print(f"  NOTE: {desc_check}")
     print(f"  {'source':<16} {'DM':<13} {'entities':>8} {'no DM result':>12}  K built (N/A)       short lists (< K)")
