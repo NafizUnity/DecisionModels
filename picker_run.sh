@@ -31,7 +31,7 @@
 set -Eeuo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONF="$HERE/picker.conf"; DM_RUN=""; DMS="DREX MEDDECIDER31"; SOURCES_ARG=""; KS_ARG="3,5,10,20"; FORMAT="native"
-NOTE="none"; NOTE_CHARS=4000; NOTE_CHARS_SET=0; NOTE_WIN=""; CANDIDATES="dm"; DMS_SET=0; STOP_TOKENS="generation_config"; ENTITY_TEXT="expanded"; MAX_NEW=512; PROMPT="original"; STANDARDS=""; STD_LEVELS="code,subcategory,category"; LIMIT=""; NAME=""; GPU_ARG=""; FOREGROUND=0; REPORT_ONLY=0; VALIDATE_ONLY=0; BATCH=1
+NOTE="none"; NOTE_CHARS=4000; NOTE_CHARS_SET=0; NOTE_WIN=""; CANDIDATES="dm"; DMS_SET=0; STOP_TOKENS="generation_config"; ENTITY_TEXT="expanded"; MAX_NEW=512; PROMPT="original"; STANDARDS=""; STD_LEVELS="code,subcategory,category,block,chapter"; LIMIT=""; NAME=""; GPU_ARG=""; FOREGROUND=0; REPORT_ONLY=0; VALIDATE_ONLY=0; BATCH=1
 while [ $# -gt 0 ]; do
     case "$1" in
         --dm-run) DM_RUN="${2:?--dm-run needs a folder}"; shift 2 ;;

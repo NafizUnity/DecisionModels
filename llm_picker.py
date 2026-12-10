@@ -20,6 +20,7 @@ RealData copy of GeminiOps/run_rag_picker.py. Changes from the uploaded file (se
     excerpt (same prompt, cut at run.max_note_chars as before) instead of its note's text, and the excerpt is part of
     the cache key. Either every entity of an input has one or none does; an excerpt longer than run.max_note_chars,
     or excerpts with run.use_note false, stop the run at validation.
+  - the standards block shows each direction's hierarchy level (code ... chapter) next to the codes it applies to.
   - STANDARDS_RULE (only with a CIHI standards block) says which parts of a direction to use for one mention (not
     the MRDx, diagnosis types, sequencing or additional codes) and lets the note be read to check its conditions.
   - run.prompt: "v2" uses SYSTEM_PROMPT_V2 / USER_PROMPT_V2 (needs the note); "cihi" uses SYSTEM_PROMPT_CIHI for an
@@ -1200,8 +1201,13 @@ def get_output_parser(model_name: str) -> BaseOutputParser:
 # Most specific first: under the max_chars budget, specific directions win.
 LEVEL_ORDER = ["code", "subcategory", "category", "block", "chapter"]
 
-HEADER = ("Canadian Coding Standards (CIHI) attached to these candidates. "
-          "Each direction lists the candidate codes it applies to:\n\n")
+# RealData: each direction also shows its level in the ICD-10-CA hierarchy (the colleague: keep the hierarchy, with the
+# level visible); the uploaded header ended "Each direction lists the candidate codes it applies to:".
+HEADER = ("Canadian Coding Standards (CIHI) attached to these candidates. Each direction gives its level in the "
+          "ICD-10-CA hierarchy (code, sub-category, category, block or chapter) and the candidate codes it applies "
+          "to:\n\n")
+LEVEL_NAME = {"code": "code", "subcategory": "sub-category", "category": "category", "block": "block",
+              "chapter": "chapter"}
 
 
 def norm_code(code: str) -> str:
@@ -1247,7 +1253,8 @@ def standards_block(codes, rows, max_chars: int) -> tuple[str, int, int]:
 
     entries, used, dropped = [], len(HEADER), 0
     for direction, h in sorted(hits.items(), key=lambda kv: kv[1]["rank"]):
-        entry = (f"[{len(entries) + 1}] {h['title']} (applies to: {', '.join(h['codes'])})\n"
+        entry = (f"[{len(entries) + 1}] {h['title']} ({LEVEL_NAME[LEVEL_ORDER[h['rank']]]} level; "
+                 f"applies to: {', '.join(h['codes'])})\n"
                  f"{direction.strip()}")
         if used + len(entry) > max_chars:
             dropped += 1

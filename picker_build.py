@@ -151,8 +151,9 @@ def main():
     ap.add_argument("--standards", default=None,
                     help="CIHI standards JSONL (cihi_standards.py): the directions covering the shown codes follow the "
                          "candidate list (llm_picker.py's standards block and rule 6)")
-    ap.add_argument("--standards-levels", default="code,subcategory,category",
-                    help="direction levels shown (default code,subcategory,category; also block, chapter)")
+    ap.add_argument("--standards-levels", default="code,subcategory,category,block,chapter",
+                    help="direction levels shown (default all five: a code inherits its category's, block's and "
+                         "chapter's directions; most specific first under --standards-max-chars)")
     ap.add_argument("--standards-max-chars", type=int, default=6000,
                     help="the standards block's character budget (default 6000; most specific directions first)")
     ap.add_argument("--prompt", default="original", choices=("original", "v2", "cihi"),
@@ -420,6 +421,18 @@ def main():
             for e in entities:   # in window mode the picker reads the excerpt alone, never the whole note
                 if e["excerpt"] is not None:
                     e["note_text"] = ""
+            if args.standards and entities:   # what the LLM will be shown, per K (llm_picker's own block builder)
+                from llm_picker import load_standards, standards_block   # noqa: E402 (yaml, tqdm: the LLM env)
+                std_rows = load_standards(Path(args.standards), std_levels)
+                cnt["standards"] = {}
+                for k in ks:
+                    blocks = [standards_block(e["dm_order"][:k], std_rows, args.standards_max_chars) for e in entities]
+                    shown_n = sorted(b[1] for b in blocks)
+                    cnt["standards"][str(k)] = {
+                        "with_block": sum(n > 0 for n in shown_n), "directions_median": shown_n[len(shown_n) // 2],
+                        "directions_max": shown_n[-1], "with_dropped": sum(b[2] > 0 for b in blocks),
+                        "dropped_total": sum(b[2] for b in blocks),
+                        "block_chars_median": sorted(len(b[0]) for b in blocks)[len(blocks) // 2]}
             counts.append(cnt)
             if not entities:
                 continue
@@ -497,6 +510,14 @@ def main():
         print(f"  {c['source']:<16} {c['dm']:<13} {c['entities']:>8} {c['skipped_no_dm_result']:>12}  "
               f"{','.join(map(str, c['ks'])) or '-':<10} {('(' + ','.join(map(str, c['ks_na'])) + ')') if c['ks_na'] else '':<8} "
               + " ".join(f"k{k}:{n}" for k, n in c["short_lists"].items()))
+    if args.standards:
+        print(f"  CIHI standards shown (levels {','.join(std_levels)}, up to {args.standards_max_chars} characters):")
+        for c in counts:
+            for k, v in c.get("standards", {}).items():
+                print(f"  {c['source']:<16} {c['dm']:<13} k{k}: entities with a block {v['with_block']}/{c['entities']}; "
+                      f"directions per entity median {v['directions_median']}, max {v['directions_max']}; block chars "
+                      f"median {v['block_chars_median']}; entities with directions left out (over the limit) "
+                      f"{v['with_dropped']} ({v['dropped_total']} directions)")
     if args.note == "first":
         print(f"  notes from {args.notes} (note link from {link_from}); the LLM sees each note's first "
               f"{args.max_note_chars} characters")
