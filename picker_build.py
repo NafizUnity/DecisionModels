@@ -155,9 +155,10 @@ def main():
                     help="direction levels shown (default code,subcategory,category; also block, chapter)")
     ap.add_argument("--standards-max-chars", type=int, default=6000,
                     help="the standards block's character budget (default 6000; most specific directions first)")
-    ap.add_argument("--prompt", default="original", choices=("original", "v2"),
+    ap.add_argument("--prompt", default="original", choices=("original", "v2", "cihi"),
                     help="original: the colleague's prompt (default); v2: llm_picker.py's SYSTEM_PROMPT_V2 (needs --note "
-                         "first/window and DM candidates)")
+                         "first/window and DM candidates); cihi: the original prompt with rules 2-3 opened for the CIHI "
+                         "directions, for entities shown one (needs --standards and --note first/window)")
     ap.add_argument("--max-note-chars", type=int, default=None,
                     help=f"with --note first: the note's first N characters (default {DEFAULT_NOTE_CHARS}); not with --note window")
     ap.add_argument("--limit", type=int, default=None, help="only the first N entities (a smoke test)")
@@ -209,6 +210,8 @@ def main():
             sys.exit(f"STOPPED: --standards-levels {args.standards_levels!r}: choose from code subcategory category block chapter")
         if args.standards_max_chars < 1:
             sys.exit("STOPPED: --standards-max-chars must be 1 or more")
+    if args.prompt == "cihi" and (args.note == "none" or not args.standards):
+        sys.exit("STOPPED: --prompt cihi needs --standards and the note (--note first/window)")
     if args.prompt == "v2" and (args.note == "none" or args.candidates != "dm"):
         sys.exit("STOPPED: --prompt v2 needs the note (--note first/window) and DM candidates (it tells the LLM the "
                  "list is ranked by a coding model)")

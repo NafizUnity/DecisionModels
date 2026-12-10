@@ -22,7 +22,8 @@ RealData copy of GeminiOps/run_rag_picker.py. Changes from the uploaded file (se
     or excerpts with run.use_note false, stop the run at validation.
   - STANDARDS_RULE (only with a CIHI standards block) says which parts of a direction to use for one mention (not
     the MRDx, diagnosis types, sequencing or additional codes) and lets the note be read to check its conditions.
-  - run.prompt: "v2" uses SYSTEM_PROMPT_V2 / USER_PROMPT_V2 (needs the note); "original" (default) keeps the prompt.
+  - run.prompt: "v2" uses SYSTEM_PROMPT_V2 / USER_PROMPT_V2 (needs the note); "cihi" uses SYSTEM_PROMPT_CIHI for an
+    entity with a standards block (needs standards and the note); "original" (default) keeps the prompt.
     The run cache is per run, so a v2 run never reads an original pick.
   - the transformers backend stops when the checkpoint leaves model weights unfilled (missing or of another shape);
     transformers itself only warns and leaves them random.
@@ -144,7 +145,19 @@ And the entity: "{entity}"
 Assign one most appropriate ICD-10 code from the following candidates, most likely first:
 {candidates_json}"""
 
-PROMPTS = ("original", "v2")
+# RealData: run.prompt "cihi" (needs a standards block and the note): the original prompt with one exception each in
+# rules 2 and 3, so they do not forbid what the CIHI directions (rule 6) ask: reading the note for a direction's
+# conditions, and a more specific code when a direction directs it. Used only for an entity with a standards block;
+# an entity without one gets the original prompt unchanged.
+_RULE2 = """unless the entity text itself contains that detail."""
+_RULE3 = """over a more specific sub-code."""
+assert SYSTEM_PROMPT.count(_RULE2) == 1 and SYSTEM_PROMPT.count(_RULE3) == 1
+SYSTEM_PROMPT_CIHI = SYSTEM_PROMPT.replace(_RULE2, _RULE2 + """ Exception: you may read the note \
+to check the conditions of a Canadian Coding Standard (rule 6).""").replace(_RULE3, _RULE3[:-1] + """, \
+unless a Canadian Coding Standard (rule 6) directs a more specific code and the \
+entity and note meet its conditions.""")
+
+PROMPTS = ("original", "v2", "cihi")
 
 # RealData: the same prompt without the clinical-note section (run.use_note: false).
 USER_PROMPT_NO_NOTE = """\
@@ -225,7 +238,14 @@ def build_prompts(entity_text, candidates, note_text, max_note_chars, standards=
         if not standards:
             return SYSTEM_PROMPT_V2, user_prompt
         return SYSTEM_PROMPT_V2 + STANDARDS_RULE_V2, user_prompt + "\n\n" + standards
-    if prompt != "original":
+    if prompt == "cihi":
+        if not use_note:
+            raise ValueError("prompt cihi needs the note (run.use_note true)")
+        if standards:   # without a standards block: the original prompt, below
+            user_prompt = USER_PROMPT.format(note_text=(note_text or "")[:max_note_chars], entity=entity_text,
+                                             candidates_json=json.dumps(candidates, indent=2))
+            return SYSTEM_PROMPT_CIHI + STANDARDS_RULE, user_prompt + "\n\n" + standards
+    elif prompt != "original":
         raise ValueError(f"unknown prompt {prompt!r}; expected one of {PROMPTS}")
     if use_note:
         user_prompt = USER_PROMPT.format(
@@ -1478,8 +1498,10 @@ def load_config(config_path):
         raise ValueError(f"model.stop_tokens must be one of {STOP_TOKENS}")
     if run.get("prompt", "original") not in PROMPTS:   # RealData
         raise ValueError(f"run.prompt must be one of {PROMPTS}")
-    if run.get("prompt") == "v2" and not run.get("use_note", True):
-        raise ValueError("run.prompt v2 needs the note (run.use_note true)")
+    if run.get("prompt") in ("v2", "cihi") and not run.get("use_note", True):
+        raise ValueError(f"run.prompt {run['prompt']} needs the note (run.use_note true)")
+    if run.get("prompt") == "cihi" and not run.get("coding_standards"):
+        raise ValueError("run.prompt cihi needs run.coding_standards (a CIHI standards file)")
     batch_size = model.get("batch_size", 1)
     if type(batch_size) is not int or batch_size < 1:
         raise ValueError("model.batch_size must be a whole number of 1 or more")

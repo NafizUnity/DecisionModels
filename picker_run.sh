@@ -18,7 +18,8 @@
 #            --entity-text mention (entity_text alone, as the RAG pipeline's picker; default expanded: the DM's input)
 #            --max-new-tokens N (default 512; the RAG pipeline's picker used 8192)
 #            --batch-size N (entities per generate call; default 1)
-#            --prompt v2 (llm_picker.py's SYSTEM_PROMPT_V2; needs --note first/window; default original)
+#            --prompt v2|cihi (v2: SYSTEM_PROMPT_V2, needs the note; cihi: SYSTEM_PROMPT_CIHI where a CIHI block is
+#              shown, needs --standards and the note; default original)
 #            --standards FILE (CIHI directions for the shown codes, from cihi_standards.py)  --standards-levels L
 #            --limit N (first N entities: smoke test)  --name NAME (picker folder under PICKER_RESULTS_DIR, or a full path)
 #            --gpu N  --conf FILE  --foreground  --report-only  --validate-only (build and check, no model)
@@ -47,7 +48,7 @@ while [ $# -gt 0 ]; do
         --max-new-tokens) MAX_NEW="${2:?--max-new-tokens needs a number}"; shift 2 ;;
         --standards) STANDARDS="${2:?--standards needs a file}"; shift 2 ;;
         --standards-levels) STD_LEVELS="${2:?--standards-levels needs a list}"; shift 2 ;;
-        --prompt) PROMPT="${2:?--prompt needs original or v2}"; shift 2 ;;
+        --prompt) PROMPT="${2:?--prompt needs original, v2 or cihi}"; shift 2 ;;
         --limit) LIMIT="${2:?--limit needs a number}"; shift 2 ;;
         --batch-size) BATCH="${2:?--batch-size needs a number}"; shift 2 ;;
         --name) NAME="${2:?--name needs a folder}"; shift 2 ;;
@@ -56,7 +57,7 @@ while [ $# -gt 0 ]; do
         --foreground) FOREGROUND=1; shift ;;
         --report-only) REPORT_ONLY=1; shift ;;
         --validate-only) VALIDATE_ONLY=1; shift ;;
-        -h|--help) sed -n '2,29p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
         *) echo "unknown option: $1 (see --help)"; exit 2 ;;
     esac
 done
@@ -73,7 +74,7 @@ for v in LLM_MODEL LLM_ENV DM_RESULTS_DIR PICKER_RESULTS_DIR; do
     [[ "${!v}" =~ ^[[:space:]]|[[:space:]]$ ]] && stop "$v in $CONF starts or ends with a space: \"${!v}\""
 done
 [ -f "$LLM_MODEL/config.json" ] || stop "LLM_MODEL $LLM_MODEL has no config.json (point it at the model folder, e.g. MODELS/gemma-4-31b-it)"
-[[ "$PROMPT" =~ ^(original|v2)$ ]] || stop "--prompt must be original or v2"
+[[ "$PROMPT" =~ ^(original|v2|cihi)$ ]] || stop "--prompt must be original, v2 or cihi"
 [[ "$NOTE" =~ ^(none|first|window)$ ]] || stop "--note must be none, first or window"
 if [ "$NOTE" = window ]; then
     [[ "$NOTE_WIN" =~ ^[0-9]+$ && "$NOTE_WIN" -ge 1 ]] || stop "--note window needs --note-window B (a whole number of 1 or more)"
