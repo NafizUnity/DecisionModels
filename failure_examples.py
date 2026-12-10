@@ -78,7 +78,8 @@ def main():
 
     s = D["settings"]
     desc_path = Path(s["descriptions"])
-    if not desc_path.is_file() or sha256(desc_path) != s["descriptions_sha256"]:
+    # the DM build's sha256, or the one picker_build.py checked when the file had changed since (descriptions_sha256_now)
+    if not desc_path.is_file() or sha256(desc_path) not in {s["descriptions_sha256"], s.get("descriptions_sha256_now")}:
         stop(f"{desc_path} is missing or has changed since the picker build (sha256 differs)")
     desc, pretty = {}, {}
     for code, text in load_descriptions(desc_path).items():
