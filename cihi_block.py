@@ -4,7 +4,8 @@ character limit, and the text shown to the model. Shared by the LLM picker (llm_
 (decision_eval.py build --standards), so every model sees the same block for the same codes. Standard library only
 (runs in the decision-model envs too).
 
-Block (BLOCK_VERSION 2, the colleague's review of 2026-12-11): an opening line, then one section per level of the
+Block (BLOCK_VERSION 3; 2 was the colleague's review of 2026-12-11, 3 adds the whole-visit caution to the opening so
+every model reads it): an opening line, then one section per level of the
 ICD-10-CA hierarchy, most specific first, each headed "Standards applicable at the <level> level:" and holding only
 the directions shown at that level, each "[n] <title> (applies to: <the listed codes it covers>)" then its text,
 numbered in the order shown. Which directions fit under max_chars: the one covering the best-ranked listed code first,
@@ -18,16 +19,19 @@ import json
 import re
 from pathlib import Path
 
-BLOCK_VERSION = 2
+BLOCK_VERSION = 3
 
 # The hierarchy's levels, most specific first.
 LEVEL_ORDER = ["code", "subcategory", "category", "block", "chapter"]
 LEVEL_NAME = {"code": "code", "subcategory": "sub-category", "category": "category", "block": "block",
               "chapter": "chapter"}
 
-# The colleague's opening line (2026-12-11).
+# The colleague's opening line (2026-12-11), then the whole-visit caution (version 3: moved here from the LLM's rule 5
+# so Drex reads it too).
 INTRO = ("The following are Canadian Coding Standards (CIHI) for the candidate codes. You can rely on them to guide "
-         "your coding decision when their conditions are met.")
+         "your coding decision when their conditions are met. They were written for coding a whole hospital visit: "
+         "what they say about the main diagnosis (MRDx), diagnosis types, sequencing, and additional or optional codes "
+         "does not decide this code.")
 
 
 def level_header(level: str) -> str:

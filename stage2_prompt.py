@@ -10,7 +10,8 @@
 SYSTEM_HEAD and OUTPUT_FORMAT are the colleague's prompt (reviewed 2026-12-11) with: the two arrows lost in copying
 restored, <note_excerpt> renamed <note> (the full-note runs are not excerpts; "the excerpt" -> "the note"), and the
 title "Rules:" kept. RULE_STANDARDS is rule 5, added only for an entity shown a standards block (an entity without one
-gets exactly its prompt in the run without standards). Standard library only.
+gets exactly its prompt in the run without standards). The whole-visit caution (ignore MRDx, diagnosis types,
+sequencing, additional codes) is in the block's opening (cihi_block.INTRO), which both models read. Standard library only.
 """
 import re
 
@@ -44,9 +45,7 @@ candidate has a dedicated code for that type (e.g., note names a rare specific t
 RULE_STANDARDS = """
 5. Coding standards: <coding_standards> holds Canadian Coding Standards (CIHI) for some candidates, grouped by the \
 level of the ICD-10-CA hierarchy they apply to. Rely on a standard when <entity> and <note> meet its conditions, even \
-if rules 3-4 would point to another candidate. The standards were written for coding a whole hospital visit: ignore \
-what they say about the main diagnosis (MRDx), diagnosis types, sequencing, and additional or optional codes. They \
-never add codes: still pick from <candidates>."""
+if rules 3-4 would point to another candidate. They never add codes: still pick from <candidates>."""
 
 OUTPUT_FORMAT = """
 
