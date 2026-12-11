@@ -11,7 +11,9 @@ plus identifier and sheet row for tracing. Reporting context (the colleague's de
 section 2): a "DAD", "NACRS" or "DAD/NACRS" label line (or "DAD – " prefix) starts a paragraph and holds until the next
 label; with --context dad (default) the paragraphs under a NACRS-only label are left out of "direction" (inpatient data),
 paragraphs before any label are kept as general; "direction_all" always holds the whole text and "nacrs_paragraphs" how
-many were left out, so the filter can be undone (--context all keeps everything). Rows are the sheet's ICD-10-CA rows (cihi_coverage.py's reading); a row
+many were left out, so the filter can be undone (--context all keeps everything). The shown text also drops the label
+itself (its "Effective <date>" stays) and every line starting "Refer to" (pointers to other standards, bulletins or the
+COVID-19 addendum, which are not included; references inside a sentence stay). Rows are the sheet's ICD-10-CA rows (cihi_coverage.py's reading); a row
 without a hierarchy level gets one from its identifier (a range: block; 3 characters: category; 4: subcategory; more:
 code) and is marked level_inferred. Identifiers that are not a code, prefix or range are listed and skipped.
 --out must not exist. Rule text is CIHI's (no patient data). Standard library only.
@@ -30,6 +32,7 @@ from cihi_rules import DIRECTION, clean  # noqa: E402
 from decision_eval import plain  # noqa: E402
 
 LABEL = re.compile(r"^\s*(DAD\s*/\s*NACRS|DAD|NACRS)\b\s*(?:[-–:]\s*)?")   # a paragraph's reporting-context label
+REFER = re.compile(r"^\s*Refer to\b")   # a line pointing to another standard, bulletin or addendum (not included)
 LEVELS = {"code level": "code", "sub-category level": "subcategory", "category level": "category",
           "block level": "block", "chapter level": "chapter"}
 
@@ -67,7 +70,7 @@ def main():
                 text_of[int(m.group(2))] = str(v)
 
     rows, levels, repaired, empty = [], collections.Counter(), 0, 0
-    ctx_count, nacrs_only_rows = collections.Counter(), 0
+    ctx_count, nacrs_only_rows, pointer_only_rows, n_labels, n_refer = collections.Counter(), 0, 0, 0, 0
     for row, ident, level, title in directions:
         text, repairs = clean(text_of.get(row, ""))
         if not text.strip():
@@ -82,10 +85,20 @@ def main():
             ctx_count[cur or "no label"] += 1
             if cur == "NACRS" and args.context == "dad":
                 n_nacrs += 1
-            else:
-                shown.append(para)
+                continue
+            body = para[m.end():] if m else para          # the label itself is not shown ("Effective ..." stays)
+            n_labels += bool(m)
+            lines = body.split("\n")
+            keep = [ln for ln in lines if not REFER.match(ln)]
+            n_refer += len(lines) - len(keep)
+            body = "\n".join(keep).strip()
+            if body:
+                shown.append(body)
         if not shown:
-            nacrs_only_rows += 1
+            if n_nacrs:
+                nacrs_only_rows += 1
+            else:
+                pointer_only_rows += 1
             continue
         loc = where(ident)
         name = LEVELS.get(level)
@@ -105,6 +118,8 @@ def main():
     print(f"  paragraphs by reporting context: {dict(sorted(ctx_count.items()))}; context {args.context}: "
           f"{sum(r['nacrs_paragraphs'] for r in rows)} NACRS-only paragraphs left out of the shown text"
           f"{f', {nacrs_only_rows} directions wholly NACRS-only skipped' if nacrs_only_rows else ''}")
+    print(f"  removed from the shown text: {n_labels} reporting-context labels, {n_refer} 'Refer to ...' lines"
+          f"{f'; {pointer_only_rows} directions with nothing but labels and Refer-to lines skipped' if pointer_only_rows else ''}")
 
 
 if __name__ == "__main__":
