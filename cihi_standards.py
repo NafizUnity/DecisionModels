@@ -12,8 +12,9 @@ section 2): a "DAD", "NACRS" or "DAD/NACRS" label line (or "DAD – " prefix) st
 label; with --context dad (default) the paragraphs under a NACRS-only label are left out of "direction" (inpatient data),
 paragraphs before any label are kept as general; "direction_all" always holds the whole text and "nacrs_paragraphs" how
 many were left out, so the filter can be undone (--context all keeps everything). The shown text also drops the label
-itself (its "Effective <date>" stays) and every line starting "Refer to" (pointers to other standards, bulletins or the
-COVID-19 addendum, which are not included; references inside a sentence stay). Rows are the sheet's ICD-10-CA rows (cihi_coverage.py's reading); a row
+itself (its "Effective <date>" stays) and every line starting "Refer to the coding standard(s) / the bulletin / the Canadian
+Coding Standards" (pointers to other standards, bulletins or the COVID-19 addendum, which are not included; other
+"Refer to" lines and references inside a sentence stay). Rows are the sheet's ICD-10-CA rows (cihi_coverage.py's reading); a row
 without a hierarchy level gets one from its identifier (a range: block; 3 characters: category; 4: subcategory; more:
 code) and is marked level_inferred. Identifiers that are not a code, prefix or range are listed and skipped.
 --out must not exist. Rule text is CIHI's (no patient data). Standard library only.
@@ -32,7 +33,8 @@ from cihi_rules import DIRECTION, clean  # noqa: E402
 from decision_eval import plain  # noqa: E402
 
 LABEL = re.compile(r"^\s*(DAD\s*/\s*NACRS|DAD|NACRS)\b\s*(?:[-–:]\s*)?")   # a paragraph's reporting-context label
-REFER = re.compile(r"^\s*Refer to\b")   # a line pointing to another standard, bulletin or addendum (not included)
+# a line pointing to another standard, bulletin or the COVID-19 addendum (not included); the sheet's only three forms
+REFER = re.compile(r"^\s*Refer to (the )?(coding standards?|bulletin|Canadian Coding Standards)\b", re.I)
 LEVELS = {"code level": "code", "sub-category level": "subcategory", "category level": "category",
           "block level": "block", "chapter level": "chapter"}
 
@@ -77,7 +79,7 @@ def main():
             empty += 1
             continue
         repaired += bool(repairs)
-        shown, cur, n_nacrs = [], None, 0
+        shown, cur, n_nacrs, n_other = [], None, 0, 0
         for para in re.split(r"\n\s*\n", text.strip()):
             m = LABEL.match(para)
             if m:
@@ -86,6 +88,7 @@ def main():
             if cur == "NACRS" and args.context == "dad":
                 n_nacrs += 1
                 continue
+            n_other += 1
             body = para[m.end():] if m else para          # the label itself is not shown ("Effective ..." stays)
             n_labels += bool(m)
             lines = body.split("\n")
@@ -95,7 +98,7 @@ def main():
             if body:
                 shown.append(body)
         if not shown:
-            if n_nacrs:
+            if not n_other:   # every paragraph was NACRS-only
                 nacrs_only_rows += 1
             else:
                 pointer_only_rows += 1

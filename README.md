@@ -303,6 +303,17 @@ lists without such a code are built exactly as without --rules. `rules_eval.py p
 checks that the only difference from the base build is that block (before any GPU run); `rules_eval.py flips` gives
 fixed / broken / McNemar p per exposure group and the rules behind the flips (after the run).
 
+Stage 2 with CIHI (GeminiOps/cihi_stage2_plan.md): Drex and the LLM picker re-rank Drex's top 20 from the same input.
+`cihi_standards.py` writes the directions; `cihi_block.py` builds the block every model sees (an opening line, one
+section per hierarchy level, the directions of the best-ranked codes first, at most 6000 characters);
+`stage2_prompt.py` holds the shared prompt (the LLM's system prompt and tagged user message; Drex's tagged context and
+short question). Drex: `stage2_rankings.py --dm-run <±500 run>`, then `realdata_run.sh --data <that file> --top 20
+--orders original --prompt stage2 --note-window 500|--note-full [--note-cap C] [--standards FILE]`. LLMs:
+`picker_run.sh --dm-run <±500 run> --prompt stage2 --note window --note-window 500|--note full [--note-cap C]
+[--standards FILE]`. Before any GPU run: `stage2_check.py --drex-run <Drex build> --picker-dir <picker build>` (same
+entity, note, codes, descriptions, standards and question for every entity; PASS/FAIL), `drex_tokens.py` (Drex token
+lengths, to choose --note-cap), `rules_eval.py parity` (a run with --standards against its twin without).
+
     python3 dm_compare.py --base $RUN1 --other $RUN1:MEDDECIDER31 --other $RESULTS_DIR/hB_sib2:DREX
 
     python3 stage2_rankings.py --dm-run $RESULTS_DIR/drex_med_desc_notewin500

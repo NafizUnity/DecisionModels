@@ -42,6 +42,13 @@ the LLM picker's CIHI standards block (cihi_block.py, the same code and text): t
 retriever's first --standards-top (default 20) codes of that source's list, most specific level first, under
 --standards-max-chars (default 6000) characters, levels from --standards-levels (default all five). A list with no
 direction gets no block (its request is exactly the one built without --standards). Options are unchanged.
+With --notes and --note-full (instead of --max-note-chars / --note-window), the excerpt is the whole note; with
+--note-cap C, a note longer than C characters is cut to the window of C // 2 characters each side of the mention
+(note_full, the same function as picker_build.py --note full).
+With --prompt stage2 (needs --notes; not with --rules), the context is the LLM picker's stage-2 sections
+(stage2_prompt.py): "<note>...</note>", "<coding_standards>...</coding_standards>" (with --standards, when the list
+has a direction) and "<entity>...</entity>", and the question stage2_prompt.QUESTION (QUESTION_STANDARDS when the
+request shows a block). Options are unchanged.
 """
 import argparse
 import csv
@@ -56,6 +63,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import cihi_block  # noqa: E402
 import lh_core  # noqa: E402
+import stage2_prompt  # noqa: E402
 from run_decision_model import cell_metrics, load_requests, n_tied_top, model_view, order_for, parse_sources, rank_options, retriever_rankings, select_requests  # noqa: E402
 
 LADDER = (1, 3, 5, 10, 20, 50, 100, 200)   # hit@k cutoffs, taken from the ranking over ALL options of a request
@@ -398,6 +406,15 @@ def rules_block(codes, rules_of, text):
     return f"\n\n{RULES_HEADER}\n" + "\n".join(lines), len(by_rule)
 
 
+def note_full(note_text, start, end, cap=None):
+    """The whole note; when cap is set and the note is longer than cap characters, the window of cap // 2 characters
+    each side of the mention instead (note_window: cuts moved to whitespace, shown as "..."). Returns (excerpt, cut).
+    The same function for the DM's and the LLM picker's full-note builds, so both see the same text."""
+    if cap is None or len(note_text) <= cap:
+        return note_text, False
+    return note_window(note_text, start, end, cap // 2)[0], True
+
+
 def cmd_build(args):
     data = json.load(open(args.src, encoding="utf8"))
     out = Path(args.run_dir).resolve()
@@ -426,13 +443,21 @@ def cmd_build(args):
                  "nothing was written")
     if (args.note_window is not None or args.max_note_chars is not None) and not args.notes:
         sys.exit("STOPPED: --max-note-chars and --note-window need --notes; nothing was written")
-    window = args.note_window
-    if window is None and args.max_note_chars is None:
+    window, full = args.note_window, args.note_full
+    if full and (window is not None or args.max_note_chars is not None):
+        sys.exit("STOPPED: give one of --max-note-chars, --note-window or --note-full; nothing was written")
+    if full and not args.notes:
+        sys.exit("STOPPED: --note-full needs --notes; nothing was written")
+    if args.note_cap is not None and (not full or args.note_cap < 2):
+        sys.exit("STOPPED: --note-cap needs --note-full and 2 or more characters; nothing was written")
+    if args.prompt == "stage2" and (not args.notes or args.rules):
+        sys.exit("STOPPED: --prompt stage2 needs --notes and is not used with --rules; nothing was written")
+    if window is None and args.max_note_chars is None and not full:
         args.max_note_chars = 3000   # the default cut: the note's first 3000 characters
     if args.notes:   # the clinical note in the DM's context
         if window is not None and window < 1:
             sys.exit("STOPPED: --note-window must be 1 or more; nothing was written")
-        if window is None and args.max_note_chars < 1:
+        if window is None and not full and args.max_note_chars < 1:
             sys.exit("STOPPED: --max-note-chars must be 1 or more; nothing was written")
         if "note_id" not in data[0]:
             sys.exit(f"STOPPED: --notes needs note_id/start/end on every entity of {args.src}; nothing was written")
@@ -501,6 +526,7 @@ def cmd_build(args):
     retr_rank = {source: [] for source in SOURCES}
     past_cut = span_mismatch = 0
     win_chars, clip_start, clip_end = [], 0, 0   # --note-window: excerpt lengths and windows the note's edge cut short
+    full_chars, full_cut = [], 0   # --note-full: excerpt lengths, notes cut to a window by --note-cap
     for d in data:
         gt = d["ground_truth_codes"][0]
         eid = str(d["entity_id"])
@@ -511,8 +537,14 @@ def cmd_build(args):
             note = notes[str(d["note_id"])]
             span_mismatch += not squash(d["entity_text"]).startswith(squash(note[d["start"]:d["end"]]) or "\0")
             extra = {"entity_state": state}
-            if window is None:
+            if full:
+                excerpt, was_cut = note_full(note, d["start"], d["end"], args.note_cap)
+                full_chars.append(len(excerpt))
+                full_cut += was_cut
+                state = f"Clinical note:\n{excerpt}\n\nDiagnosis: {state}"
+            elif window is None:
                 past_cut += d["end"] > args.max_note_chars
+                excerpt = note[:args.max_note_chars]
                 state = note_context(note, args.max_note_chars, state)
             else:
                 excerpt, at_start, at_end = note_window(note, d["start"], d["end"], window)
@@ -534,7 +566,7 @@ def cmd_build(args):
             rank = ranking.index(gt) + 1 if gt in ranking else None      # the retriever's rank of the reference code
             lengths[source].append(len(ranking))
             retr_rank[source].append(rank)
-            s_state = state
+            s_state, std_blk = state, ""
             if rules is not None:   # this source's block: rules for its first --rules-top codes (as the retriever ranked)
                 blk, k = rules_block(ranking[:args.rules_top], rules["of"], rules["text"])
                 if k:
@@ -544,11 +576,15 @@ def cmd_build(args):
             if std is not None:     # this source's block: the picker's standards block for its first --standards-top codes
                 blk, k, left = cihi_block.standards_block(ranking[:args.standards_top], std, args.standards_max_chars)
                 if k:
-                    s_state = state + "\n\n" + blk
+                    s_state, std_blk = state + "\n\n" + blk, blk
                     block_n[source] += 1
                     block_chars.append(len(blk))
                     std_shown.append(k)
                     std_left += left > 0
+            q_text = QUESTION if notes is None else QUESTION_NOTE
+            if args.prompt == "stage2":   # the picker's tagged sections, the block (if any) before the entity
+                s_state = stage2_prompt.context(excerpt, std_blk, extra["entity_state"])
+                q_text = stage2_prompt.question(bool(std_blk))
             if desc:
                 req_chars.append(len(s_state) + sum(len(c) + len(option_of[c]) + 6 for c in ranking))
                 if syn is not None:
@@ -564,7 +600,7 @@ def cmd_build(args):
                              "retriever_rank": rank, "rank1_correct": rank == 1, "codes": codes, "option_text": option_text,
                              "top": top,
                              "record": {"state": s_state, "questions": {lh_core.QUESTION_ID: {
-                                 "type": "choice", "instructions": QUESTION if notes is None else QUESTION_NOTE,
+                                 "type": "choice", "instructions": q_text,
                                  "criteria": {c: option_of[c] if desc else None for c in codes}}}}})
     held = "a source's whole ranking" if top is None else f"the first {top} codes of a source's ranking"
     if n_cut:
@@ -604,14 +640,20 @@ def cmd_build(args):
         **({"request_chars_median_p90_max": [statistics.median(req_chars), sorted(req_chars)[int(0.9 * (len(req_chars) - 1))],
                                              max(req_chars)]} if req_chars else {}),
         "max_options_read": MAX_OPTIONS, "lists_cut_to_max": n_cut, "longest_list_in_src": longest,
-        "note_link": "note_id" in data[0], "question": QUESTION if notes is None else QUESTION_NOTE,
+        "note_link": "note_id" in data[0],
+        "question": (QUESTION if notes is None else QUESTION_NOTE) if args.prompt != "stage2" else stage2_prompt.QUESTION,
+        **({"prompt": "stage2", "question_with_standards": stage2_prompt.QUESTION_STANDARDS}
+           if args.prompt == "stage2" else {}),
         "notes": str(Path(args.notes).resolve()) if notes is not None else None,
         "notes_sha256": sha(args.notes) if notes is not None else None,
-        "note_mode": (None if notes is None else "first" if window is None else "window"),
-        "max_note_chars": args.max_note_chars if notes is not None and window is None else None,
+        "note_mode": (None if notes is None else "full" if full else "first" if window is None else "window"),
+        "max_note_chars": args.max_note_chars if notes is not None and window is None and not full else None,
+        **({"note_cap": args.note_cap, "notes_cut_to_window": full_cut,
+            "note_chars_min_median_max": [min(full_chars), statistics.median(full_chars), max(full_chars)]}
+           if full else {}),
         "note_window": window if notes is not None else None,
         **({"span_mismatch": span_mismatch} if notes is not None else {}),
-        **({"mention_past_cut": past_cut} if notes is not None and window is None else {}),
+        **({"mention_past_cut": past_cut} if notes is not None and window is None and not full else {}),
         **({"window_chars_min_median_max": [min(win_chars), statistics.median(win_chars), max(win_chars)],
             "windows_clipped_at_note_start": clip_start, "windows_clipped_at_note_end": clip_end}
            if notes is not None and window is not None else {}),
@@ -624,6 +666,7 @@ def cmd_build(args):
         **({"standards": str(Path(args.standards).resolve()), "standards_sha256": sha(args.standards),
             "standards_levels": std_levels, "standards_max_chars": args.standards_max_chars,
             "standards_top": args.standards_top, "standards_directions": len(std),
+            "standards_block_version": cihi_block.BLOCK_VERSION,
             "standards_block_entities_per_source": block_n,
             "standards_block_chars_min_median_max": ([min(block_chars), statistics.median(block_chars),
                                                       max(block_chars)] if block_chars else None)}
@@ -648,14 +691,25 @@ def cmd_build(args):
                   f"than 20% are. MedDecider reads only 10 options and is not affected.")
     if notes is not None:
         n_notes = len({str(d['note_id']) for d in data})
-        if window is None:
-            print(f"context: the clinical note's first {args.max_note_chars} characters, then 'Diagnosis: <entity text>'; "
-                  f"question: {QUESTION_NOTE!r}")
+        tail = (f"then 'Diagnosis: <entity text>'; question: {QUESTION_NOTE!r}" if args.prompt != "stage2"
+                else "in the stage-2 '<note>' section")
+        if args.prompt == "stage2":
+            print(f"prompt stage2: context '<note>', '<coding_standards>' (when shown), '<entity>' (stage2_prompt.py); "
+                  f"question {stage2_prompt.QUESTION!r} (with a block: {stage2_prompt.QUESTION_STANDARDS!r})")
+        if full:
+            fc = sorted(full_chars)
+            print("context: the whole clinical note" + (f", cut to {args.note_cap // 2} characters each side of the "
+                  f"mention when longer than {args.note_cap}" if args.note_cap else "")
+                  + f"; {n_notes} notes; excerpt characters min/median/max {fc[0]}/{statistics.median(fc):g}/{fc[-1]}; "
+                  f"cut to a window: {full_cut} of {len(data)} entities; note text at start:end differs from "
+                  f"entity_text: {span_mismatch}")
+        elif window is None:
+            print(f"context: the clinical note's first {args.max_note_chars} characters, {tail}")
             print(f"  {n_notes} notes; mention past the cut (not in the excerpt): {past_cut} of "
                   f"{len(data)} entities; note text at start:end differs from entity_text: {span_mismatch}")
         else:
             print(f"context: the clinical note from {window} characters before the entity to {window} after it (cuts "
-                  f"moved to whitespace, shown as '...'), then 'Diagnosis: <entity text>'; question: {QUESTION_NOTE!r}")
+                  f"moved to whitespace, shown as '...'), {tail}")
             print(f"  {n_notes} notes; excerpt characters min/median/max {min(win_chars)}/{statistics.median(win_chars):g}/"
                   f"{max(win_chars)}; fewer than {window} characters before the entity (note starts first): {clip_start}, "
                   f"after it (note ends first): {clip_end} of {len(data)} entities; note text at start:end differs "
@@ -672,7 +726,8 @@ def cmd_build(args):
             print(f"  block characters: median {statistics.median(bc):g}, p90 {bc[int(0.9 * (len(bc) - 1))]}, max {bc[-1]}")
     if std is not None:
         bc = sorted(block_chars)
-        print(f"standards: {len(std)} directions ({','.join(std_levels)}) from {args.standards}. After the context, the "
+        where = "In the context before '<entity>'" if args.prompt == "stage2" else "After the context"
+        print(f"standards: {len(std)} directions ({','.join(std_levels)}) from {args.standards}. {where}, the "
               f"LLM picker's CIHI block for the retriever's first {args.standards_top} codes of each list, at most "
               f"{args.standards_max_chars} characters:")
         print("  entities with a block: " + ", ".join(f"{s} {block_n[s]}/{len(data)}" for s in SOURCES))
@@ -881,6 +936,9 @@ def cmd_report(args):
         note_desc = "no notes"
     elif cut.get("note_mode") == "window":
         note_desc = f"note: {cut['note_window']} characters each side of the entity"
+    elif cut.get("note_mode") == "full":
+        note_desc = "note: the whole note" + (f" (cut to {cut['note_cap'] // 2} characters each side of the entity "
+                                              f"when longer than {cut['note_cap']})" if cut.get("note_cap") else "")
     else:
         note_desc = f"note: its first {cut.get('max_note_chars')} characters"
     if hier:
@@ -1032,6 +1090,14 @@ if __name__ == "__main__":
                    help="with --rules: the rules of the retriever's first K codes (default 20); the options are unchanged")
     b.add_argument("--rules-keep-dated", action="store_true",
                    help="with --rules: also show rules with an effective date (left out by default)")
+    b.add_argument("--note-full", action="store_true",
+                   help="with --notes: the whole note (not with --max-note-chars / --note-window)")
+    b.add_argument("--note-cap", type=int, default=None, metavar="C",
+                   help="with --note-full: a note longer than C characters is cut to C // 2 characters each side of "
+                        "the mention (default: no cut)")
+    b.add_argument("--prompt", default="default", choices=("default", "stage2"),
+                   help="stage2: the LLM picker's stage-2 sections in the context and its short question "
+                        "(stage2_prompt.py; needs --notes)")
     b.add_argument("--standards", help="cihi_standards.jsonl (cihi_standards.py): after the context, the LLM picker's "
                    "CIHI standards block for the retriever's first --standards-top codes of each list (not with --rules)")
     b.add_argument("--standards-top", type=int, default=20, metavar="K",

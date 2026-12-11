@@ -158,7 +158,12 @@ to check the conditions of a Canadian Coding Standard (rule 6).""").replace(_RUL
 unless a Canadian Coding Standard (rule 6) directs a more specific code and the \
 entity and note meet its conditions.""")
 
-PROMPTS = ("original", "v2", "cihi")
+PROMPTS = ("original", "v2", "cihi", "stage2")
+
+# RealData: run.prompt "stage2" (needs the note): stage2_prompt.py, shared with Drex's stage-2 build (decision_eval.py
+# build --prompt stage2), so both read the same sections; rule 5 and the <coding_standards> section only for an entity
+# shown a standards block.
+import stage2_prompt  # noqa: E402
 
 # RealData: the same prompt without the clinical-note section (run.use_note: false).
 USER_PROMPT_NO_NOTE = """\
@@ -228,6 +233,12 @@ def check_excerpts(entities, run):
 
 def build_prompts(entity_text, candidates, note_text, max_note_chars, standards="", use_note=True, prompt="original"):
     """(system, user) prompts; without standards they are the baseline prompts. RealData: prompt "v2" (with the note)."""
+    if prompt == "stage2":
+        if not use_note:
+            raise ValueError("prompt stage2 needs the note (run.use_note true)")
+        return (stage2_prompt.system_prompt(bool(standards)),
+                stage2_prompt.user_prompt((note_text or "")[:max_note_chars], standards, entity_text,
+                                          json.dumps(candidates, indent=2)))
     if prompt == "v2":
         if not use_note:
             raise ValueError("prompt v2 needs the note (run.use_note true)")
@@ -1197,7 +1208,7 @@ def get_output_parser(model_name: str) -> BaseOutputParser:
 
 
 # Optional CIHI coding standards: RealData moved them to cihi_block.py (shared with decision_eval.py build --standards)
-from cihi_block import (HEADER, LEVEL_NAME, LEVEL_ORDER, applies, load_standards, norm_code,  # noqa: E402,F401
+from cihi_block import (INTRO, LEVEL_NAME, LEVEL_ORDER, applies, load_standards, norm_code,  # noqa: E402,F401
                         select_standards, standards_block)
 
 
@@ -1440,7 +1451,7 @@ def load_config(config_path):
         raise ValueError(f"model.stop_tokens must be one of {STOP_TOKENS}")
     if run.get("prompt", "original") not in PROMPTS:   # RealData
         raise ValueError(f"run.prompt must be one of {PROMPTS}")
-    if run.get("prompt") in ("v2", "cihi") and not run.get("use_note", True):
+    if run.get("prompt") in ("v2", "cihi", "stage2") and not run.get("use_note", True):
         raise ValueError(f"run.prompt {run['prompt']} needs the note (run.use_note true)")
     if run.get("prompt") == "cihi" and not run.get("coding_standards"):
         raise ValueError("run.prompt cihi needs run.coding_standards (a CIHI standards file)")

@@ -38,6 +38,10 @@ cuts moved to whitespace, shown as "..."), in the original prompt's note section
 (note_excerpt) and keeps its real note_id; the configs' max_note_chars is set to the longest excerpt, so the picker's
 note cut never shortens one. When the DM run was built with the same --note-window and notes file, every excerpt is
 checked against the DM's own context (it stops on any difference); otherwise the build says that no check was possible.
+Full note (--note full --notes notes.jsonl [--note-cap C]): each entity's excerpt is its whole note; with --note-cap,
+a note longer than C characters is cut to C // 2 characters each side of the mention (decision_eval.note_full, the
+same function as the DM's --note-full build). Carried like a window's excerpt (note_excerpt; never cut again).
+--prompt stage2 (needs the note and DM candidates): stage2_prompt.py's prompt, shared with Drex's stage-2 build.
 Descriptions come from the index file named in the DM build_meta.json. When that file has changed since the DM build
 (sha256 differs), the build goes on only if every code the DM showed has the same description in it now (checked against
 the option texts in requests.jsonl; DM runs with descriptions alone, not synonyms); it records both sha256 values.
@@ -53,15 +57,16 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import lh_core  # noqa: E402
-from decision_eval import (ORDERS, SOURCES, load_descriptions, load_notes, note_window, parse_ks, squash,  # noqa: E402
-                           window_context)
+from cihi_block import BLOCK_VERSION  # noqa: E402
+from decision_eval import (ORDERS, SOURCES, load_descriptions, load_notes, note_full, note_window, parse_ks,  # noqa: E402
+                           squash, window_context)
 from run_decision_model import model_view, parse_sources, rank_options, retriever_rankings  # noqa: E402
 
 DM_NAMES = tuple(lh_core.MODELS_INFO)
 RETRIEVER = "RETRIEVER"   # --candidates retriever: the row name in place of a DM
 # none: no clinical note; first: the note's first --max-note-chars characters; window: --note-window characters each
 # side of the mention (as the DM's --note-window build)
-NOTE_MODES = ("none", "first", "window")
+NOTE_MODES = ("none", "first", "window", "full")
 DEFAULT_NOTE_CHARS = 4000
 
 
@@ -138,7 +143,11 @@ def main():
     ap.add_argument("--format", default="native", choices=("native", "requests"))
     ap.add_argument("--note", default="none", choices=NOTE_MODES,
                     help="none: no clinical note (default); first: the note's first --max-note-chars characters; "
-                         "window: --note-window characters each side of the mention")
+                         "window: --note-window characters each side of the mention; full: the whole note "
+                         "(--note-cap: a longer note is cut around the mention)")
+    ap.add_argument("--note-cap", type=int, default=None, metavar="C",
+                    help="with --note full: a note longer than C characters is cut to C // 2 characters each side "
+                         "of the mention (default: no cut)")
     ap.add_argument("--notes", default=None, help="notes.jsonl (note_id, note_text); needed with --note first/window")
     ap.add_argument("--note-window", type=int, default=None,
                     help="with --note window: characters before and after the mention (e.g. 500, as the DM's build)")
@@ -156,10 +165,11 @@ def main():
                          "chapter's directions; most specific first under --standards-max-chars)")
     ap.add_argument("--standards-max-chars", type=int, default=6000,
                     help="the standards block's character budget (default 6000; most specific directions first)")
-    ap.add_argument("--prompt", default="original", choices=("original", "v2", "cihi"),
+    ap.add_argument("--prompt", default="original", choices=("original", "v2", "cihi", "stage2"),
                     help="original: the colleague's prompt (default); v2: llm_picker.py's SYSTEM_PROMPT_V2 (needs --note "
                          "first/window and DM candidates); cihi: the original prompt with rules 2-3 opened for the CIHI "
-                         "directions, for entities shown one (needs --standards and --note first/window)")
+                         "directions, for entities shown one (needs --standards and --note first/window); stage2: "
+                         "stage2_prompt.py, shared with Drex's stage-2 build (needs the note and DM candidates)")
     ap.add_argument("--max-note-chars", type=int, default=None,
                     help=f"with --note first: the note's first N characters (default {DEFAULT_NOTE_CHARS}); not with --note window")
     ap.add_argument("--limit", type=int, default=None, help="only the first N entities (a smoke test)")
@@ -196,7 +206,11 @@ def main():
             sys.exit("STOPPED: --max-note-chars cuts the note's start (--note first); --note window does not cut, leave it out")
     elif args.note_window is not None:
         sys.exit("STOPPED: --note-window is only used with --note window")
-    if args.note != "window" and args.max_note_chars is None:
+    if args.note == "full" and args.max_note_chars is not None:
+        sys.exit("STOPPED: --max-note-chars cuts the note's start (--note first); --note full does not, leave it out")
+    if args.note_cap is not None and (args.note != "full" or args.note_cap < 2):
+        sys.exit("STOPPED: --note-cap needs --note full and 2 or more characters")
+    if args.note not in ("window", "full") and args.max_note_chars is None:
         args.max_note_chars = DEFAULT_NOTE_CHARS   # as before, so folders built before this keep matching
     if args.max_note_chars is not None and args.max_note_chars < 1:
         sys.exit("STOPPED: --max-note-chars must be 1 or more")
@@ -213,6 +227,8 @@ def main():
             sys.exit("STOPPED: --standards-max-chars must be 1 or more")
     if args.prompt == "cihi" and (args.note == "none" or not args.standards):
         sys.exit("STOPPED: --prompt cihi needs --standards and the note (--note first/window)")
+    if args.prompt == "stage2" and (args.note == "none" or args.candidates != "dm"):
+        sys.exit("STOPPED: --prompt stage2 needs the note (--note first/window/full) and DM candidates")
     if args.prompt == "v2" and (args.note == "none" or args.candidates != "dm"):
         sys.exit("STOPPED: --prompt v2 needs the note (--note first/window) and DM candidates (it tells the LLM the "
                  "list is ranked by a coding model)")
@@ -303,13 +319,17 @@ def main():
 
     # ---- --note window: each entity's own excerpt, and a check against the DM's context when it saw the same window ----
     excerpts, parity = {}, None
-    if args.note == "window":
+    if args.note in ("window", "full"):
         for e in keep:
             nid, start, end = links[e]
             note = notes[nid]
             if not (isinstance(start, int) and isinstance(end, int) and 0 <= start <= end <= len(note)):
                 sys.exit(f"STOPPED: {e}: start/end ({start}, {end}) do not lie inside its note ({len(note)} characters)")
-            excerpts[e] = note_window(note, start, end, args.note_window)
+            if args.note == "window":
+                excerpts[e] = note_window(note, start, end, args.note_window)
+            else:   # (excerpt, cut to a window, cut to a window): the same shape as note_window's
+                text, cut = note_full(note, start, end, args.note_cap)
+                excerpts[e] = (text, cut, cut)
         if not all(x[0].strip(". ") for x in excerpts.values()):
             sys.exit("STOPPED: an entity's note excerpt is empty; check the notes file and the note links")
         # the window is centred on start:end, so a wrong notes file centres it on other text (the DM build's rule)
@@ -319,7 +339,10 @@ def main():
             sys.exit(f"STOPPED: {len(off)} of {len(keep)} mentions are not at start:end of their note in {args.notes} "
                      f"(first: {off[:5]}); is it the notes file of this DM run?")
         same_notes = build.get("notes_sha256") == sha256(args.notes)
-        if build.get("note_mode") == "window" and build.get("note_window") == args.note_window and same_notes:
+        if args.note == "full":
+            parity = ("not checked: --note full (compare with a DM stage-2 build made with --note-full: "
+                      "stage2_check.py)")
+        elif build.get("note_mode") == "window" and build.get("note_window") == args.note_window and same_notes:
             checked, bad = window_parity(reqs, keep, links, notes, args.note_window, state)
             if bad:
                 sys.exit(f"STOPPED: {len(bad)} of {checked} DM requests hold another note window than the one rebuilt "
@@ -349,6 +372,10 @@ def main():
         settings.update(notes=str(Path(args.notes).resolve()), notes_sha256=sha256(args.notes), note_link_from=link_from)
     if args.note == "window":   # likewise
         settings["note_window"] = args.note_window
+    if args.note_cap is not None:   # likewise
+        settings["note_cap"] = args.note_cap
+    if args.standards:   # likewise: the block's format (cihi_block.py), which changes what the LLM is shown
+        settings["standards_block_version"] = BLOCK_VERSION
     if desc_check:   # likewise: only when the index file changed after the DM build (its descriptions checked above)
         settings["descriptions_sha256_now"] = desc_sha_now
     meta_path = out / "build_meta.json"
@@ -413,12 +440,16 @@ def main():
                 # note_text[start:end] is not the entity text (the DM's input starts with the entity text)
                 cnt["span_mismatch"] = sum(not squash(e["text"]).startswith(
                     squash(e["note_text"][e["start"]:e["end"]]) or "\0") for e in entities)
+            if args.note == "full" and entities:
+                lens = sorted(len(e["excerpt"]) for e in entities)
+                cnt["note_chars_min_median_max"] = [lens[0], lens[len(lens) // 2], lens[-1]]
+                cnt["notes_cut_to_window"] = sum(excerpts[e["r"]["entity_id"]][1] for e in entities)
             if args.note == "window" and entities:
                 lens = sorted(len(e["excerpt"]) for e in entities)
                 cnt["window_chars_min_median_max"] = [lens[0], lens[len(lens) // 2], lens[-1]]
                 cnt["windows_clipped_at_note_start"] = sum(excerpts[e["r"]["entity_id"]][1] for e in entities)
                 cnt["windows_clipped_at_note_end"] = sum(excerpts[e["r"]["entity_id"]][2] for e in entities)
-            for e in entities:   # in window mode the picker reads the excerpt alone, never the whole note
+            for e in entities:   # window/full mode: the picker reads the excerpt alone, never the note again
                 if e["excerpt"] is not None:
                     e["note_text"] = ""
             if args.standards and entities:   # what the LLM will be shown, per K (llm_picker's own block builder)
@@ -464,8 +495,9 @@ def main():
                     "candidates": [{"code": c, "description": desc[c]} for c in e["dm_order"]]},
                     ensure_ascii=False) + "\n" for e in entities)
                 picker_paths = {"input": f"../requests/{name}.jsonl"}
-            # window mode: the picker's note cut (max_note_chars) is the longest excerpt, so it never shortens one
-            note_cut = args.max_note_chars if args.note != "window" else max(len(e["excerpt"]) for e in entities)
+            # window/full mode: the picker's note cut (max_note_chars) is the longest excerpt: it never shortens one
+            note_cut = (args.max_note_chars if args.note not in ("window", "full")
+                        else max(len(e["excerpt"]) for e in entities))
             for k in ks:
                 cfg = {"picker": {"format": args.format, **picker_paths,
                                   **({"standards": settings["standards"]} if args.standards else {}),
@@ -534,6 +566,15 @@ def main():
                       f"min/median/max {'/'.join(map(str, c['window_chars_min_median_max']))}  clipped at the note's "
                       f"start/end: {c['windows_clipped_at_note_start']}/{c['windows_clipped_at_note_end']}  span does "
                       f"not match the entity text: {c.get('span_mismatch', 0)}")
+    elif args.note == "full":
+        print(f"  notes from {args.notes} (note link from {link_from}); the LLM sees the whole note"
+              + (f", cut to {args.note_cap // 2} characters each side of the mention when longer than {args.note_cap}"
+                 if args.note_cap else "") + f". {parity}")
+        for c in counts:
+            if c["entities"]:
+                print(f"  {c['source']:<16} {c['dm']:<13} {c.get('notes', 0):>5} notes  note characters "
+                      f"min/median/max {'/'.join(map(str, c['note_chars_min_median_max']))}  cut to a window: "
+                      f"{c['notes_cut_to_window']}  span does not match the entity text: {c.get('span_mismatch', 0)}")
     print(f"  {sum(1 for f in files if f.startswith('configs/'))} picker configs in {out / 'configs'}")
 
 

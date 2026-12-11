@@ -381,6 +381,7 @@ def main():
             "note_mode": b1.get("note_mode") if args.context == "same" else None,
             "max_note_chars": b1.get("max_note_chars") if args.context == "same" else None,
             "note_window": b1.get("note_window") if args.context == "same" else None,
+            "note_cap": b1.get("note_cap") if args.context == "same" else None,
             "synonyms": args.synonyms, "synonym_pick": args.synonym_pick if args.synonyms else None}
     lh_core.write_json_atomic(out / "build_meta.json", meta)
 

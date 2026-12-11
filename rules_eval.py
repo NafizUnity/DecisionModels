@@ -20,6 +20,8 @@ with BASE's pick as the reference point:
   other codes only       rules only on other listed codes (the risky group for right picks)
 Then the rules behind the flips (a rule counts for a flip when it covers the reference, BASE's pick or the new pick) and
 the most frequent code pairs. Codes, counts and rule texts only. Standard library only.
+A --prompt stage2 run (both runs built with it) holds the block inside the context, before "<entity>", and asks
+stage2_prompt.QUESTION_STANDARDS where a block is shown (QUESTION otherwise); parity checks both.
 For a --standards run, a "rule" is a direction shown in the request's block (cihi_block.py's choice under the build's
 character limit), named by its title, level and sheet rows; it covers the listed codes in its "applies to".
 """
@@ -34,6 +36,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import lh_core  # noqa: E402
 import cihi_block  # noqa: E402
+import stage2_prompt  # noqa: E402
 from decision_eval import SOURCES, load_rules, plain, rules_block, sha  # noqa: E402
 from hier_build import load_run, ranked_keys, stop  # noqa: E402
 from run_decision_model import model_view, parse_sources, retriever_rankings  # noqa: E402
@@ -55,12 +58,14 @@ class Blocks:
 
     def __init__(self, run, override=None):
         meta = json.loads((Path(run) / "build_meta.json").read_text())
+        self.stage2 = meta.get("prompt") == "stage2"
         self.kind = "rules" if meta.get("rules") else "standards" if meta.get("standards") else None
         if self.kind is None:
             stop(f"{run} was not built with --rules or --standards")
         path = override or meta[self.kind]
         if not Path(path).is_file():
-            stop(f"the {self.kind} file {path} is not found (give --rules)")
+            stop(f"the {self.kind} file {path} is not found (give its new path with --rules FILE; for a "
+                 f"--standards run, the standards file)")
         if sha(path) != meta[f"{self.kind}_sha256"]:
             stop(f"{path} differs from the {self.kind} file {run} was built with (sha256 in build_meta.json)")
         if self.kind == "rules":
@@ -76,6 +81,18 @@ class Blocks:
             return rules_block(codes, self.rules_of, self.text)
         blk, k, _ = cihi_block.standards_block(codes, self.rows, self.max_chars)
         return ("\n\n" + blk if k else ""), k
+
+    def expected(self, base_state, codes):
+        """(the context the block run should hold for a base request with base_state, number of rules/directions)."""
+        blk, k = self.block(codes)
+        if not k:
+            return base_state, 0
+        if not self.stage2:
+            return base_state + blk, k
+        parts = stage2_prompt.parse_context(base_state)
+        if parts is None or parts[1]:
+            return None, k   # not a stage-2 context without a block: cannot be the base
+        return stage2_prompt.context(parts[0], blk[2:], parts[2]), k
 
     def covered(self, codes):
         if self.kind == "rules":
@@ -93,6 +110,9 @@ class Blocks:
 def cmd_parity(args):
     blocks = Blocks(args.rules_run, args.rules)
     base, new = read_requests(args.base), read_requests(args.rules_run)
+    base_meta = json.loads((Path(args.base) / "build_meta.json").read_text())
+    if (base_meta.get("prompt") == "stage2") != blocks.stage2:
+        stop("one run was built with --prompt stage2 and the other without; compare runs built the same way")
     missing = sorted(set(new) - set(base))
     if missing:
         stop(f"{len(missing)} request(s) of the rules run are not in the base run (first: {missing[:3]})")
@@ -101,17 +121,25 @@ def cmd_parity(args):
     for i, r in new.items():
         b = base[i]
         st_new, st_base = r["record"]["state"], b["record"]["state"]
-        rest = lambda x: {**x, "record": {**x["record"], "state": None}}  # noqa: E731
+        qid = lh_core.QUESTION_ID
+        rest = lambda x: {**x, "record": {**x["record"], "state": None, "questions": {  # noqa: E731
+            qid: {**x["record"]["questions"][qid], "instructions": None}}}}
         if rest(r) != rest(b):
             c["other field differs"] += 1
             bad.append(i)
             continue
-        blk, k = blocks.block(rankings[(r["entity_id"], r["source"])][:blocks.top])
+        want, k = blocks.expected(st_base, rankings[(r["entity_id"], r["source"])][:blocks.top])
+        q_new, q_base = r["record"]["questions"][qid]["instructions"], b["record"]["questions"][qid]["instructions"]
+        if q_new != (stage2_prompt.question(bool(k)) if blocks.stage2 else q_base):
+            c["question differs"] += 1
+            bad.append(i)
+            continue
+        blk = blocks.block(rankings[(r["entity_id"], r["source"])][:blocks.top])[0]
         if st_new == st_base:
             c["no block, identical" if not k else "block expected, none found"] += 1
             if k:
                 bad.append(i)
-        elif k and st_new == st_base + blk:
+        elif k and st_new == want:
             c["base context + expected block"] += 1
             if shown < args.show and r["order"] == "original":
                 shown += 1

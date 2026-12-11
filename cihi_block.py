@@ -1,23 +1,37 @@
 #!/usr/bin/env python3
-"""The CIHI standards block: which directions (cihi_standards.py's JSONL) apply to a list of codes, in what order, under
-a character limit, and the text shown to the model. Shared by the LLM picker (llm_picker.py, after the candidate list)
-and stage 1 (decision_eval.py build --standards, after the context), so both see the same block for the same codes.
-Moved unchanged from llm_picker.py. Standard library only (runs in the decision-model envs too).
+"""The CIHI standards block: which directions (cihi_standards.py's JSONL) apply to a list of codes, which of them fit a
+character limit, and the text shown to the model. Shared by the LLM picker (llm_picker.py) and the decision-model builds
+(decision_eval.py build --standards), so every model sees the same block for the same codes. Standard library only
+(runs in the decision-model envs too).
+
+Block (BLOCK_VERSION 2, the colleague's review of 2026-12-11): an opening line, then one section per level of the
+ICD-10-CA hierarchy, most specific first, each headed "Standards applicable at the <level> level:" and holding only
+the directions shown at that level, each "[n] <title> (applies to: <the listed codes it covers>)" then its text,
+numbered in the order shown. Which directions fit under max_chars: the one covering the best-ranked listed code first,
+then the most specific level, then the order first met; a direction that would push the whole block past max_chars is
+left out and the next one is tried. (Version 1 filled the limit level first, so code-level directions of low-ranked
+codes could crowd out the directions of the first codes.) Codes are matched on their characters only (norm_code), and
+the limit is measured with every code dotted (E11.9, the longer form), so a dotted list (the LLM's) and an undotted one
+(Drex's) get the same directions; "applies to" shows the codes as they were given (never longer than measured).
 """
 import json
 import re
 from pathlib import Path
 
-# Most specific first: under the max_chars budget, specific directions win.
-LEVEL_ORDER = ["code", "subcategory", "category", "block", "chapter"]
+BLOCK_VERSION = 2
 
-# RealData: each direction also shows its level in the ICD-10-CA hierarchy (the colleague: keep the hierarchy, with the
-# level visible); the uploaded header ended "Each direction lists the candidate codes it applies to:".
-HEADER = ("Canadian Coding Standards (CIHI) attached to these candidates. Each direction gives its level in the "
-          "ICD-10-CA hierarchy (code, sub-category, category, block or chapter) and the candidate codes it applies "
-          "to:\n\n")
+# The hierarchy's levels, most specific first.
+LEVEL_ORDER = ["code", "subcategory", "category", "block", "chapter"]
 LEVEL_NAME = {"code": "code", "subcategory": "sub-category", "category": "category", "block": "block",
               "chapter": "chapter"}
+
+# The colleague's opening line (2026-12-11).
+INTRO = ("The following are Canadian Coding Standards (CIHI) for the candidate codes. You can rely on them to guide "
+         "your coding decision when their conditions are met.")
+
+
+def level_header(level: str) -> str:
+    return f"Standards applicable at the {LEVEL_NAME[level]} level:"
 
 
 def norm_code(code: str) -> str:
@@ -43,50 +57,86 @@ def applies(row: dict, code: str) -> bool:
     return row["range_lo"] <= c[:3] <= row["range_hi"]
 
 
+def dotted(code: str) -> str:
+    """'E119' -> 'E11.9' (llm_picker.to_dotted's rule); a dotted or 3-character code is kept."""
+    code = (code or "").strip()
+    if not code or "." in code:
+        return code
+    return code if len(code) <= 3 else code[:3] + "." + code[3:]
+
+
+def _entry(n, d, key="applies_to"):
+    return f"[{n}] {d['title']} (applies to: {', '.join(d[key])})\n{d['direction']}"
+
+
+def _assemble(entries_by_level):
+    """INTRO, then one headed section per level that has entries (most specific level first)."""
+    sections = [level_header(lv) + "\n" + "\n\n".join(entries_by_level[lv])
+                for lv in LEVEL_ORDER if entries_by_level.get(lv)]
+    return INTRO + "\n\n" + "\n\n".join(sections)
+
+
+def _render(shown, key="applies_to"):
+    """The block for the shown directions (any order): by level, most specific first; within a level in fill order;
+    codes from d[key]. Returns (text, [(direction record, its number)])."""
+    by_level, numbered, n = {}, [], 0
+    for level in LEVEL_ORDER:
+        for d in sorted((x for x in shown if x["level"] == level), key=lambda x: x["priority"]):
+            n += 1
+            by_level.setdefault(level, []).append(_entry(n, d, key))
+            numbered.append((d, n))
+    return _assemble(by_level), numbered
+
+
 def select_standards(codes, rows, max_chars: int) -> list:
-    """RealData: standards_block's choice as records, in its order: one per distinct direction that applies to any of
-    `codes` (title, level, the candidate codes it applies to, the sheet identifiers and rows behind it, its text, its
-    rendered entry, and shown: False when it would overflow max_chars). standards_block renders the shown ones."""
+    """One record per distinct direction that applies to any of `codes` (a ranked list, best first): title, level
+    (its most specific level when the same text is filed at several), applies_to (the listed codes it covers, in list
+    order), best_rank (1-based rank of the first of them), identifiers and sheet_rows (the English sheet's), direction
+    (its text), shown (False: left out over max_chars), n (its number in the block; None if left out) and entry (its
+    text in the block; None if left out). Shown records come first, in the order of the block, then the left-out ones
+    in fill order. standards_block renders the shown ones."""
     hits = {}
-    for code in codes:
+    for i, code in enumerate(codes):
         for r in rows:
             if not applies(r, code):
                 continue
-            h = hits.setdefault(r["direction"], {"title": r["title"], "codes": [],
-                                                 "rank": LEVEL_ORDER.index(r["level"]), "identifiers": [], "rows": []})
-            h["rank"] = min(h["rank"], LEVEL_ORDER.index(r["level"]))
+            h = hits.setdefault(r["direction"], {"title": r["title"], "codes": [], "best_rank": i + 1,
+                                                 "level_i": LEVEL_ORDER.index(r["level"]), "identifiers": [],
+                                                 "rows": [], "first": len(hits)})
+            h["level_i"] = min(h["level_i"], LEVEL_ORDER.index(r["level"]))
             if code not in h["codes"]:
                 h["codes"].append(code)
             for key, val in (("identifiers", r.get("identifier")), ("rows", r.get("sheet_row"))):
                 if val is not None and val not in h[key]:
                     h[key].append(val)
-
-    out, used, n = [], len(HEADER), 0
-    for direction, h in sorted(hits.items(), key=lambda kv: kv[1]["rank"]):
-        entry = (f"[{n + 1}] {h['title']} ({LEVEL_NAME[LEVEL_ORDER[h['rank']]]} level; "
-                 f"applies to: {', '.join(h['codes'])})\n"
-                 f"{direction.strip()}")
-        shown = used + len(entry) <= max_chars
-        if shown:
-            n += 1
-            used += len(entry) + 2
-        out.append({"title": h["title"], "level": LEVEL_ORDER[h["rank"]], "applies_to": h["codes"],
-                    "identifiers": h["identifiers"], "sheet_rows": h["rows"], "direction": direction.strip(),
-                    "entry": entry if shown else None, "shown": shown})
+    recs = [{"title": h["title"], "level": LEVEL_ORDER[h["level_i"]], "applies_to": h["codes"],
+             "best_rank": h["best_rank"], "identifiers": h["identifiers"], "sheet_rows": h["rows"],
+             "direction": direction.strip(), "priority": (h["best_rank"], h["level_i"], h["first"]),
+             "measured": [dotted(c) for c in h["codes"]]}
+            for direction, h in hits.items()]
+    recs.sort(key=lambda d: d["priority"])
+    shown = []
+    for d in recs:   # fill order: best-ranked code first, then the most specific level
+        if len(_render(shown + [d], "measured")[0]) <= max_chars:
+            shown.append(d)
+    numbered = _render(shown)[1] if shown else []
+    out = []
+    for d, n in numbered:
+        out.append({**{k: v for k, v in d.items() if k not in ("priority", "measured")}, "shown": True, "n": n,
+                    "entry": _entry(n, d)})
+    kept = {id(d) for d in shown}
+    out += [{**{k: v for k, v in d.items() if k not in ("priority", "measured")}, "shown": False, "n": None,
+             "entry": None}
+            for d in recs if id(d) not in kept]
     return out
 
 
-def standards_block(codes, rows, max_chars: int) -> tuple[str, int, int]:
-    """Render the directions that apply to any of `codes`.
-
-    Returns (block, n_included, n_dropped); block is "" when nothing applies.
-    Directions are ordered most-specific level first, then by the rank of the
-    first candidate they apply to; any that would overflow max_chars are dropped.
-    RealData: the choice is select_standards'.
-    """
+def standards_block(codes, rows, max_chars: int) -> tuple:
+    """(block, number of directions shown, number left out over max_chars); block is "" when none is shown."""
     sel = select_standards(codes, rows, max_chars)
-    entries = [d["entry"] for d in sel if d["shown"]]
-    dropped = len(sel) - len(entries)
-    if not entries:
-        return "", 0, dropped
-    return HEADER + "\n\n".join(entries), len(entries), dropped
+    by_level = {}
+    for d in sel:
+        if d["shown"]:   # in the block's order
+            by_level.setdefault(d["level"], []).append(d["entry"])
+    n_shown = sum(d["shown"] for d in sel)
+    return (_assemble(by_level) if n_shown else ""), n_shown, len(sel) - n_shown

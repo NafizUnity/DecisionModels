@@ -28,12 +28,17 @@
 #   --orders original: only the retriever's order (default: original and shuf1); a later run without it adds shuf1.
 #   options: --models "DREX CLEF"  --sources "A B"  --orders original  --ks "1,3,5"  --gpu 1  --name my_run (under RESULTS_DIR, or a full path)  --conf FILE  --no-smoke
 #            --note  --max-note-chars N  --note-window B  --synonyms N  --synonym-pick fixed|match
-#            --data FILE  --prebuilt  --rules FILE  --rules-top K  --standards FILE
+#            --data FILE  --prebuilt  --rules FILE  --rules-top K  --standards FILE  --note-full  --note-cap C
+#            --prompt default|stage2
 #   --rules FILE (cihi_rules.py's jsonl): after the context, the coding rules of the codes among the retriever's first
 #   --rules-top (default 20) codes of each list, each rule once; lists with no such code are built as without it.
 #   --standards FILE (cihi_standards.py's jsonl; not with --rules): after the context, the LLM picker's CIHI standards
 #   block (cihi_block.py: all five levels, most specific first, at most 6000 characters) for the retriever's first 20
 #   codes of each list; lists with no direction are built as without it.
+#   --note-full (implies --note; not with --max-note-chars / --note-window): the whole note; --note-cap C: a note longer
+#   than C characters is cut to C/2 each side of the entity. Default name ..._notefull[capC].
+#   --prompt stage2 (needs a note option): the LLM picker's stage-2 sections in the context (<note>, <coding_standards>
+#   with --standards, <entity>) and its short question (stage2_prompt.py), for a stage-2 run with --data.
 #            --foreground  --report-only  --smoke-only (stop after the smoke test)  --smoke-n N (smoke sample of at least N)
 #
 # Paths (data, index, models, RESULTS_DIR) come from realdata.conf (run realdata_setup.sh first). The build runs in this terminal; the model runs then
@@ -44,7 +49,7 @@ set -Eeuo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ARGS=("$@")
 CONF="$HERE/realdata.conf"; DESC=0; TOP=""; NAME=""; GPU_ARG=""; MODELS_ARG=""; SMOKE=1; FOREGROUND=0; REPORT_ONLY=0
-SMOKE_ONLY=0; SMOKE_N=""; SOURCES_ARG=""; KS_ARG=""; ORDERS_ARG=""; NOTE=0; NOTE_CHARS=3000; NOTE_CHARS_SET=0; NOTE_WIN=""; SYN=""; SYN_PICK="fixed"; DATA_ARG=""; PREBUILT=0; RULES=""; RULES_TOP=""; STANDARDS=""
+SMOKE_ONLY=0; SMOKE_N=""; SOURCES_ARG=""; KS_ARG=""; ORDERS_ARG=""; NOTE=0; NOTE_CHARS=3000; NOTE_CHARS_SET=0; NOTE_WIN=""; SYN=""; SYN_PICK="fixed"; DATA_ARG=""; PREBUILT=0; RULES=""; RULES_TOP=""; STANDARDS=""; NOTE_FULL=0; NOTE_CAP=""; PROMPT="default"
 while [ $# -gt 0 ]; do
     case "$1" in
         --desc) DESC=1; shift ;;
@@ -55,6 +60,9 @@ while [ $# -gt 0 ]; do
         --rules) RULES="${2:?--rules needs a cihi_rules.jsonl}"; shift 2 ;;
         --rules-top) RULES_TOP="${2:?--rules-top needs K}"; shift 2 ;;
         --standards) STANDARDS="${2:?--standards needs a cihi_standards.jsonl}"; shift 2 ;;
+        --note-full) NOTE_FULL=1; NOTE=1; shift ;;
+        --note-cap) NOTE_CAP="${2:?--note-cap needs a number of characters}"; shift 2 ;;
+        --prompt) PROMPT="${2:?--prompt needs default or stage2}"; shift 2 ;;
         --data) DATA_ARG="${2:?--data needs a ranking file}"; shift 2 ;;
         --synonyms) SYN="${2:?--synonyms needs a number}"; shift 2 ;;
         --synonym-pick) SYN_PICK="${2:?--synonym-pick needs fixed or match}"; shift 2 ;;
@@ -71,7 +79,7 @@ while [ $# -gt 0 ]; do
         --report-only) REPORT_ONLY=1; shift ;;
         --smoke-only) SMOKE_ONLY=1; FOREGROUND=1; shift ;;
         --smoke-n) SMOKE_N="${2:?--smoke-n needs a number}"; shift 2 ;;
-        -h|--help) sed -n '2,39p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,47p' "$0"; exit 0 ;;
         *) echo "unknown option: $1 (see --help)"; exit 2 ;;
     esac
 done
@@ -120,6 +128,19 @@ if [ -n "$NOTE_WIN" ]; then
     [[ "$NOTE_WIN" =~ ^[0-9]+$ && "$NOTE_WIN" -ge 1 ]] || stop "--note-window must be a whole number of 1 or more"
     [ "$NOTE_CHARS_SET" = 0 ] || stop "give --max-note-chars (the note's start) or --note-window (around the entity), not both"
 fi
+if [ "$NOTE_FULL" = 1 ]; then
+    [ -z "$NOTE_WIN" ] && [ "$NOTE_CHARS_SET" = 0 ] || stop "give one of --max-note-chars, --note-window or --note-full"
+fi
+if [ -n "$NOTE_CAP" ]; then
+    [ "$NOTE_FULL" = 1 ] || stop "--note-cap needs --note-full"
+    [[ "$NOTE_CAP" =~ ^[0-9]+$ && "$NOTE_CAP" -ge 2 ]] || stop "--note-cap must be a whole number of 2 or more"
+fi
+[[ "$PROMPT" =~ ^(default|stage2)$ ]] || stop "--prompt must be default or stage2"
+if [ "$PROMPT" = stage2 ]; then
+    [ "$NOTE" = 1 ] || stop "--prompt stage2 needs a note option (--note-window B or --note-full)"
+    [ -z "$RULES" ] || stop "--prompt stage2 is not used with --rules"
+    [ "$PREBUILT" = 0 ] || stop "--prebuilt takes no build options (--prompt)"
+fi
 if [ -n "$SMOKE_N" ] && ! [[ "$SMOKE_N" =~ ^[0-9]+$ && "$SMOKE_N" -ge 1 ]]; then stop "--smoke-n must be a whole number of 1 or more"; fi
 if [ "$SMOKE_ONLY" = 1 ] && { [ "$SMOKE" = 0 ] || [ "$REPORT_ONLY" = 1 ]; }; then stop "--smoke-only cannot be combined with --no-smoke or --report-only"; fi
 for m in $RUN_MODELS; do
@@ -143,7 +164,7 @@ PY="$(dirname "$(command -v conda)")/python"; [ -x "$PY" ] || PY=python3
 # ---- run folder -------------------------------------------------------------------------------------------------------
 RESULTS_DIR="${RESULTS_DIR:-$HERE/results}"
 if [ -z "$NAME" ]; then
-    NAME="real_$([ -n "$TOP" ] && echo "top$TOP" || echo whole_list)$([ "$DESC" = 1 ] && echo _desc || true)$([ -n "$SYN" ] && echo "_syn$SYN$([ "$SYN_PICK" = match ] && echo match || true)" || true)$([ "$NOTE" = 1 ] && { [ -n "$NOTE_WIN" ] && echo "_notewin$NOTE_WIN" || echo "_note$NOTE_CHARS"; } || true)"
+    NAME="real_$([ -n "$TOP" ] && echo "top$TOP" || echo whole_list)$([ "$DESC" = 1 ] && echo _desc || true)$([ -n "$SYN" ] && echo "_syn$SYN$([ "$SYN_PICK" = match ] && echo match || true)" || true)$([ "$NOTE" = 1 ] && { [ "$NOTE_FULL" = 1 ] && echo "_notefull${NOTE_CAP:+cap$NOTE_CAP}" || { [ -n "$NOTE_WIN" ] && echo "_notewin$NOTE_WIN" || echo "_note$NOTE_CHARS"; }; } || true)$([ "$PROMPT" = stage2 ] && echo _stage2 || true)$([ -n "$STANDARDS" ] && echo _cihi || true)"
 fi
 case "$NAME" in /*) RUN="$NAME" ;; *) RUN="$RESULTS_DIR/$NAME" ;; esac   # --name: a full path, or a name under RESULTS_DIR
 cd "$HERE"
@@ -200,7 +221,7 @@ fi
 # Stage 1 (this terminal): checks and build. Stage 2 (background): smoke test, full runs, report.
 if [ "${REALDATA_STAGE:-1}" = 1 ]; then
     if [ "$PREBUILT" = 1 ] && [ "$REPORT_ONLY" = 0 ]; then say "Run folder $RUN | prebuilt requests (hier_build.py) | models $RUN_MODELS | sources ${SOURCES_ARG:-all} | orders ${ORDERS_ARG:-all} | GPU $GPU"
-    else [ "$REPORT_ONLY" = 1 ] && say "Report only: $RUN | models $RUN_MODELS" || say "Run folder $RUN | options: $([ "$DESC" = 1 ] && echo "code + description" || echo "bare codes")$([ -n "$SYN" ] && echo " + up to $SYN synonyms ($SYN_PICK)" || true); $([ -n "$TOP" ] && echo "top $TOP" || echo "whole lists"); context: $([ "$NOTE" = 1 ] && { [ -n "$NOTE_WIN" ] && echo "note ($NOTE_WIN chars each side of the entity) + entity" || echo "note (first $NOTE_CHARS chars) + entity"; } || echo "entity text")$([ -n "$RULES" ] && echo " + coding rules (first ${RULES_TOP:-20} codes)" || true)$([ -n "$STANDARDS" ] && echo " + CIHI standards block (first 20 codes)" || true) | models $RUN_MODELS | sources ${SOURCES_ARG:-all} | orders ${ORDERS_ARG:-all} | GPU $GPU"; fi
+    else [ "$REPORT_ONLY" = 1 ] && say "Report only: $RUN | models $RUN_MODELS" || say "Run folder $RUN | options: $([ "$DESC" = 1 ] && echo "code + description" || echo "bare codes")$([ -n "$SYN" ] && echo " + up to $SYN synonyms ($SYN_PICK)" || true); $([ -n "$TOP" ] && echo "top $TOP" || echo "whole lists"); context: $([ "$NOTE" = 1 ] && { [ "$NOTE_FULL" = 1 ] && echo "whole note${NOTE_CAP:+ (cap $NOTE_CAP)} + entity" || { [ -n "$NOTE_WIN" ] && echo "note ($NOTE_WIN chars each side of the entity) + entity" || echo "note (first $NOTE_CHARS chars) + entity"; }; } || echo "entity text")$([ "$PROMPT" = stage2 ] && echo " (stage-2 prompt)" || true)$([ -n "$RULES" ] && echo " + coding rules (first ${RULES_TOP:-20} codes)" || true)$([ -n "$STANDARDS" ] && echo " + CIHI standards block (first 20 codes)" || true) | models $RUN_MODELS | sources ${SOURCES_ARG:-all} | orders ${ORDERS_ARG:-all} | GPU $GPU"; fi
     [ -d "$MODELS" ] || stop "models folder $MODELS not found: run bash realdata_setup.sh"
     if [ "$REPORT_ONLY" = 0 ] && [ "$PREBUILT" = 1 ]; then
         [ -f "$RUN/requests.jsonl" ] || stop "--prebuilt: $RUN has no requests.jsonl (make it with hier_build.py --out $RUN)"
@@ -222,7 +243,7 @@ if [ "${REALDATA_STAGE:-1}" = 1 ]; then
         if [ -f "$RUN/requests.jsonl" ]; then
             # reuse the build only if it was made from the same data, index, K and notes
             if ! verdict="$(DATA="$DATA" INDEX="$([ "$DESC" = 1 ] && echo "$INDEX" || true)" TOP="$TOP" \
-                    NOTES_FILE="$([ "$NOTE" = 1 ] && echo "$NOTES" || true)" NOTE_CHARS="$NOTE_CHARS" NOTE_WIN="$NOTE_WIN" SYN="$SYN" SYN_PICK="$SYN_PICK" RULES="$RULES" RULES_TOP="${RULES_TOP:-20}" STANDARDS="$STANDARDS" "$PY" - "$RUN/build_meta.json" <<'PY'
+                    NOTES_FILE="$([ "$NOTE" = 1 ] && echo "$NOTES" || true)" NOTE_CHARS="$NOTE_CHARS" NOTE_WIN="$NOTE_WIN" NOTE_FULL="$NOTE_FULL" NOTE_CAP="$NOTE_CAP" PROMPT="$PROMPT" SYN="$SYN" SYN_PICK="$SYN_PICK" RULES="$RULES" RULES_TOP="${RULES_TOP:-20}" STANDARDS="$STANDARDS" HERE="$HERE" "$PY" - "$RUN/build_meta.json" <<'PY'
 import hashlib, json, os, sys
 from pathlib import Path
 meta_path = Path(sys.argv[1])
@@ -241,9 +262,12 @@ if (meta.get("notes_sha256") is None) != (notes is None): problems.append("built
 elif notes and meta.get("notes_sha256") != sha(notes): problems.append("NOTES differs from the one it was built with")
 elif notes:
     # builds made before --note-window existed have no note_mode: they used the note's first max_note_chars characters
-    built = (meta.get("note_mode") or "first", meta.get("note_window") if meta.get("note_mode") == "window" else meta.get("max_note_chars"))
-    asked = ("window", int(os.environ["NOTE_WIN"])) if os.environ["NOTE_WIN"] else ("first", int(os.environ["NOTE_CHARS"]))
-    say = lambda m, n: f"{n} note characters each side of the entity" if m == "window" else f"the first {n} note characters"  # noqa: E731
+    mode = meta.get("note_mode") or "first"
+    built = (mode, meta.get("note_window") if mode == "window" else meta.get("note_cap") if mode == "full" else meta.get("max_note_chars"))
+    asked = (("full", int(os.environ["NOTE_CAP"]) if os.environ["NOTE_CAP"] else None) if os.environ["NOTE_FULL"] == "1"
+             else ("window", int(os.environ["NOTE_WIN"])) if os.environ["NOTE_WIN"] else ("first", int(os.environ["NOTE_CHARS"])))
+    say = lambda m, n: (f"{n} note characters each side of the entity" if m == "window" else  # noqa: E731
+                        f"the whole note (cap {n})" if m == "full" else f"the first {n} note characters")
     if built != asked: problems.append(f"built with {say(*built)}, asked for {say(*asked)}")
 want_syn = (int(os.environ["SYN"]), os.environ["SYN_PICK"]) if os.environ["SYN"] else (None, None)
 have_syn = (meta.get("synonyms"), meta.get("synonym_pick"))
@@ -254,9 +278,14 @@ rules = os.environ["RULES"] or None
 if (meta.get("rules_sha256") is None) != (rules is None): problems.append("built " + ("without" if rules else "with") + " coding rules")
 elif rules and meta.get("rules_sha256") != sha(rules): problems.append("the rules file differs from the one it was built with")
 elif rules and meta.get("rules_top") != int(os.environ["RULES_TOP"]): problems.append(f"built with rules for the first {meta.get('rules_top')} codes, asked for {os.environ['RULES_TOP']}")
+if (meta.get("prompt") or "default") != os.environ["PROMPT"]: problems.append(f"built with prompt {meta.get('prompt') or 'default'}, asked for {os.environ['PROMPT']}")
 standards = os.environ["STANDARDS"] or None
 if (meta.get("standards_sha256") is None) != (standards is None): problems.append("built " + ("without" if standards else "with") + " CIHI standards")
 elif standards and meta.get("standards_sha256") != sha(standards): problems.append("the standards file differs from the one it was built with")
+elif standards:   # the block's format (cihi_block.py); builds made before the version was recorded hold version 1
+    sys.path.insert(0, os.environ["HERE"])
+    from cihi_block import BLOCK_VERSION
+    if meta.get("standards_block_version", 1) != BLOCK_VERSION: problems.append(f"built with standards block version {meta.get('standards_block_version', 1)}, the code now writes {BLOCK_VERSION}")
 print("; ".join(problems) if problems else f"same inputs ({meta.get('requests')} requests)")
 sys.exit(1 if problems else 0)
 PY
@@ -268,11 +297,13 @@ PY
             [ -n "$SYN" ] && build+=(--synonyms "$SYN" --synonym-pick "$SYN_PICK")
             [ -n "$TOP" ] && build+=(--top "$TOP")
             if [ "$NOTE" = 1 ]; then
-                if [ -n "$NOTE_WIN" ]; then build+=(--notes "$NOTES" --note-window "$NOTE_WIN")
+                if [ "$NOTE_FULL" = 1 ]; then build+=(--notes "$NOTES" --note-full); [ -n "$NOTE_CAP" ] && build+=(--note-cap "$NOTE_CAP")
+                elif [ -n "$NOTE_WIN" ]; then build+=(--notes "$NOTES" --note-window "$NOTE_WIN")
                 else build+=(--notes "$NOTES" --max-note-chars "$NOTE_CHARS"); fi
             fi
             [ -n "$RULES" ] && build+=(--rules "$RULES" --rules-top "${RULES_TOP:-20}")
             [ -n "$STANDARDS" ] && build+=(--standards "$STANDARDS")
+            [ "$PROMPT" = stage2 ] && build+=(--prompt stage2)
             say "Build: decision_eval.py build ${build[*]}"
             "$PY" decision_eval.py build "${build[@]}" || stop "build failed (see above; nothing was written)"
         fi

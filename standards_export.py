@@ -9,8 +9,10 @@ standards_block on each entity's shown candidates, so the file holds exactly wha
   entity_id, note_id, reference_code, reference_rank (its rank in the DM's list; null: not in it), dm_top1,
   candidates [{rank, code, description}] as shown, block_chars, n_shown, n_left_out (over the character limit),
   directions [{n (its number in the prompt; null if left out), title, level, applies_to (shown candidates it covers),
-  covers_reference, covers_dm_top1, identifiers and sheet_rows (the English sheet rows behind it), shown, direction}],
-  prompt_block (the exact text added after the candidate list; "" when nothing applies).
+  best_rank (rank of the first of them), covers_reference, covers_dm_top1, identifiers and sheet_rows (the English
+  sheet rows behind it), shown, direction}] (shown ones in the block's order, then those left out),
+  prompt_block (the exact block text; "" when nothing applies: after the candidate list with the original/v2/cihi
+  prompts, in the <coding_standards> section before <entity> with --prompt stage2; the meta records the prompt).
 Only entities shown at least one direction are written, unless --all. FILE.meta.json records the folder, standards
 file (sha256), levels, character limit and counts.
 No entity or note text unless --with-entity-text (adds entity_text: patient data; keep that file on the server).
@@ -24,6 +26,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import cihi_block  # noqa: E402
 
 
 def main():
@@ -69,12 +72,12 @@ def main():
             t = truth.get(e["entity_id"], {})
             ref = lp.dotless(e["ground_truth_codes"][0])
             top1 = lp.dotless(t.get("dm_top1") or (cands[0] if cands else ""))
-            num, dirs = 0, []
+            dirs = []
             for d in sel:
-                num += d["shown"]
                 cov = {lp.dotless(c) for c in d["applies_to"]}
-                dirs.append({"n": num if d["shown"] else None, "title": d["title"], "level": d["level"],
-                             "applies_to": d["applies_to"], "covers_reference": ref in cov, "covers_dm_top1": top1 in cov,
+                dirs.append({"n": d["n"], "title": d["title"], "level": d["level"],
+                             "applies_to": d["applies_to"], "best_rank": d["best_rank"],
+                             "covers_reference": ref in cov, "covers_dm_top1": top1 in cov,
                              "identifiers": d["identifiers"], "sheet_rows": d["sheet_rows"], "shown": d["shown"],
                              "direction": d["direction"]})
             rec = {"entity_id": e["entity_id"], "note_id": e["note_id"],
@@ -88,6 +91,7 @@ def main():
             written += 1
     meta = {"picker_dir": str(folder), "config": cfg.name, "standards": str(std_path),
             "standards_sha256": hashlib.sha256(Path(std_path).read_bytes()).hexdigest(), "levels": levels,
+            "block_version": cihi_block.BLOCK_VERSION, "prompt": run.get("prompt", "original"),
             "max_chars": max_chars, "k": k, "entities": len(entities), "with_block": with_block,
             "with_directions_left_out": left_out_ents, "written": written, "entity_text": args.with_entity_text}
     out.with_name(out.name + ".meta.json").write_text(json.dumps(meta, indent=1) + "\n", encoding="utf8")

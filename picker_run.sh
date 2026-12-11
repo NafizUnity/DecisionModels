@@ -11,15 +11,16 @@
 #   --note-window cut). A K above what a DM read (MedDecider-31B: 10) reads N/A. Every source x DM x K is one config.
 #   options: --dm-run NAME (a folder under DM_RESULTS_DIR, or a full path; required)  --dms "DREX MEDDECIDER31"
 #            --sources "A B" (default: all)  --ks "3,5,10,20"  --format native|requests (default native)
-#            --note none|first|window (default none)  --max-note-chars N (--note first; default 4000)
+#            --note none|first|window|full (default none)  --max-note-chars N (--note first; default 4000)
 #            --note-window B (--note window: characters each side of the mention, e.g. 500)
+#            --note-cap C (--note full: a note longer than C characters is cut to C/2 each side of the mention)
 #            --candidates retriever (no DM: the retriever's own top K in its order, as the original RAG picker)
 #            --stop-tokens tokenizer_eos (the original script's generation; default: the model's own end tokens)
 #            --entity-text mention (entity_text alone, as the RAG pipeline's picker; default expanded: the DM's input)
 #            --max-new-tokens N (default 512; the RAG pipeline's picker used 8192)
 #            --batch-size N (entities per generate call; default 1)
-#            --prompt v2|cihi (v2: SYSTEM_PROMPT_V2, needs the note; cihi: SYSTEM_PROMPT_CIHI where a CIHI block is
-#              shown, needs --standards and the note; default original)
+#            --prompt v2|cihi|stage2 (v2: SYSTEM_PROMPT_V2, needs the note; cihi: SYSTEM_PROMPT_CIHI where a CIHI block
+#              is shown, needs --standards and the note; stage2: stage2_prompt.py, shared with Drex; default original)
 #            --standards FILE (CIHI directions for the shown codes, from cihi_standards.py)  --standards-levels L
 #            --limit N (first N entities: smoke test)  --name NAME (picker folder under PICKER_RESULTS_DIR, or a full path)
 #            --gpu N  --conf FILE  --foreground  --report-only  --validate-only (build and check, no model)
@@ -31,7 +32,7 @@
 set -Eeuo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONF="$HERE/picker.conf"; DM_RUN=""; DMS="DREX MEDDECIDER31"; SOURCES_ARG=""; KS_ARG="3,5,10,20"; FORMAT="native"
-NOTE="none"; NOTE_CHARS=4000; NOTE_CHARS_SET=0; NOTE_WIN=""; CANDIDATES="dm"; DMS_SET=0; STOP_TOKENS="generation_config"; ENTITY_TEXT="expanded"; MAX_NEW=512; PROMPT="original"; STANDARDS=""; STD_LEVELS="code,subcategory,category,block,chapter"; LIMIT=""; NAME=""; GPU_ARG=""; FOREGROUND=0; REPORT_ONLY=0; VALIDATE_ONLY=0; BATCH=1
+NOTE="none"; NOTE_CHARS=4000; NOTE_CHARS_SET=0; NOTE_WIN=""; NOTE_CAP=""; CANDIDATES="dm"; DMS_SET=0; STOP_TOKENS="generation_config"; ENTITY_TEXT="expanded"; MAX_NEW=512; PROMPT="original"; STANDARDS=""; STD_LEVELS="code,subcategory,category,block,chapter"; LIMIT=""; NAME=""; GPU_ARG=""; FOREGROUND=0; REPORT_ONLY=0; VALIDATE_ONLY=0; BATCH=1
 while [ $# -gt 0 ]; do
     case "$1" in
         --dm-run) DM_RUN="${2:?--dm-run needs a folder}"; shift 2 ;;
@@ -43,12 +44,13 @@ while [ $# -gt 0 ]; do
         --note) NOTE="${2:?--note needs none, first or window}"; shift 2 ;;
         --max-note-chars) NOTE_CHARS="${2:?--max-note-chars needs a number}"; NOTE_CHARS_SET=1; shift 2 ;;
         --note-window) NOTE_WIN="${2:?--note-window needs a number}"; shift 2 ;;
+        --note-cap) NOTE_CAP="${2:?--note-cap needs a number}"; shift 2 ;;
         --stop-tokens) STOP_TOKENS="${2:?--stop-tokens needs generation_config or tokenizer_eos}"; shift 2 ;;
         --entity-text) ENTITY_TEXT="${2:?--entity-text needs expanded or mention}"; shift 2 ;;
         --max-new-tokens) MAX_NEW="${2:?--max-new-tokens needs a number}"; shift 2 ;;
         --standards) STANDARDS="${2:?--standards needs a file}"; shift 2 ;;
         --standards-levels) STD_LEVELS="${2:?--standards-levels needs a list}"; shift 2 ;;
-        --prompt) PROMPT="${2:?--prompt needs original, v2 or cihi}"; shift 2 ;;
+        --prompt) PROMPT="${2:?--prompt needs original, v2, cihi or stage2}"; shift 2 ;;
         --limit) LIMIT="${2:?--limit needs a number}"; shift 2 ;;
         --batch-size) BATCH="${2:?--batch-size needs a number}"; shift 2 ;;
         --name) NAME="${2:?--name needs a folder}"; shift 2 ;;
@@ -57,7 +59,7 @@ while [ $# -gt 0 ]; do
         --foreground) FOREGROUND=1; shift ;;
         --report-only) REPORT_ONLY=1; shift ;;
         --validate-only) VALIDATE_ONLY=1; shift ;;
-        -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,31p' "$0"; exit 0 ;;
         *) echo "unknown option: $1 (see --help)"; exit 2 ;;
     esac
 done
@@ -74,8 +76,13 @@ for v in LLM_MODEL LLM_ENV DM_RESULTS_DIR PICKER_RESULTS_DIR; do
     [[ "${!v}" =~ ^[[:space:]]|[[:space:]]$ ]] && stop "$v in $CONF starts or ends with a space: \"${!v}\""
 done
 [ -f "$LLM_MODEL/config.json" ] || stop "LLM_MODEL $LLM_MODEL has no config.json (point it at the model folder, e.g. MODELS/gemma-4-31b-it)"
-[[ "$PROMPT" =~ ^(original|v2|cihi)$ ]] || stop "--prompt must be original, v2 or cihi"
-[[ "$NOTE" =~ ^(none|first|window)$ ]] || stop "--note must be none, first or window"
+[[ "$PROMPT" =~ ^(original|v2|cihi|stage2)$ ]] || stop "--prompt must be original, v2, cihi or stage2"
+[[ "$NOTE" =~ ^(none|first|window|full)$ ]] || stop "--note must be none, first, window or full"
+if [ -n "$NOTE_CAP" ]; then
+    [ "$NOTE" = full ] || stop "--note-cap is only used with --note full"
+    [[ "$NOTE_CAP" =~ ^[0-9]+$ && "$NOTE_CAP" -ge 2 ]] || stop "--note-cap must be a whole number of 2 or more"
+fi
+[ "$NOTE" != full ] || [ "$NOTE_CHARS_SET" = 0 ] || stop "--max-note-chars is for --note first; --note full does not cut the note's start"
 if [ "$NOTE" = window ]; then
     [[ "$NOTE_WIN" =~ ^[0-9]+$ && "$NOTE_WIN" -ge 1 ]] || stop "--note window needs --note-window B (a whole number of 1 or more)"
     [ "$NOTE_CHARS_SET" = 0 ] || stop "--max-note-chars is for --note first; --note window does not cut the note"
@@ -122,7 +129,7 @@ cd "$HERE"
 case "$DM_RUN" in /*) DM_DIR="$DM_RUN" ;; *) DM_DIR="$DM_RESULTS_DIR/$DM_RUN" ;; esac
 [ -f "$DM_DIR/requests.jsonl" ] || stop "$DM_DIR has no requests.jsonl (is --dm-run a DM run folder?)"
 if [ -z "$NAME" ]; then
-    NAME="$(basename "$DM_DIR")__llm$([ "$CANDIDATES" = retriever ] && echo _retriever || true)$([ "$STOP_TOKENS" = tokenizer_eos ] && echo _tokeos || true)$([ "$ENTITY_TEXT" = mention ] && echo _mention || true)$([ "$MAX_NEW" != 512 ] && echo "_mnt$MAX_NEW" || true)$([ "$NOTE" = first ] && echo "_note$NOTE_CHARS" || true)$([ "$NOTE" = window ] && echo "_notewin$NOTE_WIN" || true)$([ "$FORMAT" = requests ] && echo _requests || true)$([ "$PROMPT" != original ] && echo "_prompt$PROMPT" || true)$([ -n "$STANDARDS" ] && echo _cihi || true)$([ -n "$LIMIT" ] && echo "_smoke$LIMIT" || true)"
+    NAME="$(basename "$DM_DIR")__llm$([ "$CANDIDATES" = retriever ] && echo _retriever || true)$([ "$STOP_TOKENS" = tokenizer_eos ] && echo _tokeos || true)$([ "$ENTITY_TEXT" = mention ] && echo _mention || true)$([ "$MAX_NEW" != 512 ] && echo "_mnt$MAX_NEW" || true)$([ "$NOTE" = first ] && echo "_note$NOTE_CHARS" || true)$([ "$NOTE" = window ] && echo "_notewin$NOTE_WIN" || true)$([ "$NOTE" = full ] && echo "_notefull${NOTE_CAP:+cap$NOTE_CAP}" || true)$([ "$FORMAT" = requests ] && echo _requests || true)$([ "$PROMPT" != original ] && echo "_prompt$PROMPT" || true)$([ -n "$STANDARDS" ] && echo _cihi || true)$([ -n "$LIMIT" ] && echo "_smoke$LIMIT" || true)"
 fi
 case "$NAME" in /*) OUT="$NAME" ;; *) OUT="$PICKER_RESULTS_DIR/$NAME" ;; esac
 
@@ -132,12 +139,13 @@ if [ "$REPORT_ONLY" = 1 ]; then
 fi
 
 # ---- stage 1 (this terminal): build and validate -----------------------------------------------------------------------
-say "DM run $DM_DIR | DMs $DMS | sources ${SOURCES_ARG:-all} | K $KS_ARG | format $FORMAT | note: $(case "$NOTE" in none) echo none ;; first) echo "first $NOTE_CHARS chars" ;; window) echo "$NOTE_WIN chars each side of the mention" ;; esac) | entity text $ENTITY_TEXT | max_new_tokens $MAX_NEW | prompt $PROMPT | CIHI standards ${STANDARDS:-none} | GPU $GPU"
+say "DM run $DM_DIR | DMs $DMS | sources ${SOURCES_ARG:-all} | K $KS_ARG | format $FORMAT | note: $(case "$NOTE" in none) echo none ;; first) echo "first $NOTE_CHARS chars" ;; window) echo "$NOTE_WIN chars each side of the mention" ;; full) echo "whole note${NOTE_CAP:+ (cap $NOTE_CAP)}" ;; esac) | entity text $ENTITY_TEXT | max_new_tokens $MAX_NEW | prompt $PROMPT | CIHI standards ${STANDARDS:-none} | GPU $GPU"
 build=("$PY" picker_build.py --dm-run "$DM_DIR" --out "$OUT" --llm-model "$LLM_MODEL" --candidates "$CANDIDATES" --ks "$KS_ARG"
        --format "$FORMAT" --stop-tokens "$STOP_TOKENS" --note "$NOTE"
        --entity-text "$ENTITY_TEXT" --max-new-tokens "$MAX_NEW" --prompt "$PROMPT")
-[ "$NOTE" != window ] && build+=(--max-note-chars "$NOTE_CHARS")
+[[ "$NOTE" =~ ^(none|first)$ ]] && build+=(--max-note-chars "$NOTE_CHARS")
 [ "$NOTE" = window ] && build+=(--note-window "$NOTE_WIN")
+[ -n "$NOTE_CAP" ] && build+=(--note-cap "$NOTE_CAP")
 [ "$NOTE" != none ] && build+=(--notes "$NOTES")
 [ "$CANDIDATES" = dm ] && build+=(--dms "$DMS")
 [ -n "$SOURCES_ARG" ] && build+=(--sources "$SOURCES_ARG")
