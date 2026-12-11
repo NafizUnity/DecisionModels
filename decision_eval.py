@@ -37,6 +37,11 @@ list:\n- [D62] <rule>\n- [J189, J159] <rule>": the rules of the codes among the 
 ranking (so the block does not depend on the option order). A list with no such code gets no block: its request is
 exactly the one built without --rules. Options are unchanged. Rules with an effective date are left out unless
 --rules-keep-dated.
+With --standards cihi_standards.jsonl (cihi_standards.py; not with --rules), each request's context ends with "\n\n" and
+the LLM picker's CIHI standards block (cihi_block.py, the same code and text): the directions that apply to the
+retriever's first --standards-top (default 20) codes of that source's list, most specific level first, under
+--standards-max-chars (default 6000) characters, levels from --standards-levels (default all five). A list with no
+direction gets no block (its request is exactly the one built without --standards). Options are unchanged.
 """
 import argparse
 import csv
@@ -49,6 +54,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import cihi_block  # noqa: E402
 import lh_core  # noqa: E402
 from run_decision_model import cell_metrics, load_requests, n_tied_top, model_view, order_for, parse_sources, rank_options, retriever_rankings, select_requests  # noqa: E402
 
@@ -469,6 +475,26 @@ def cmd_build(args):
         block_n, block_chars = {s: 0 for s in SOURCES}, []
     elif args.rules_top != 20 or args.rules_keep_dated:
         sys.exit("STOPPED: --rules-top / --rules-keep-dated need --rules; nothing was written")
+    std = None
+    std_levels = [x for x in args.standards_levels.replace(" ", ",").split(",") if x]
+    if args.standards:   # the LLM picker's CIHI standards block for the retriever's first --standards-top, after the context
+        if args.rules:
+            sys.exit("STOPPED: give --rules or --standards, not both; nothing was written")
+        if not Path(args.standards).is_file():
+            sys.exit(f"STOPPED: --standards {args.standards} not found; nothing was written")
+        if args.standards_top < 1 or args.standards_max_chars < 1:
+            sys.exit("STOPPED: --standards-top and --standards-max-chars must be 1 or more; nothing was written")
+        if not std_levels or set(std_levels) - set(cihi_block.LEVEL_ORDER):
+            sys.exit(f"STOPPED: --standards-levels {args.standards_levels!r}: choose from "
+                     f"{' '.join(cihi_block.LEVEL_ORDER)}; nothing was written")
+        std = cihi_block.load_standards(args.standards, std_levels)
+        if not std:
+            sys.exit(f"STOPPED: no direction read from {args.standards} at levels {std_levels}; nothing was written")
+        block_n, block_chars, std_shown, std_left = {s: 0 for s in SOURCES}, [], [], 0
+    elif (args.standards_top != 20 or args.standards_max_chars != 6000
+          or std_levels != list(cihi_block.LEVEL_ORDER)):
+        sys.exit("STOPPED: --standards-top / --standards-max-chars / --standards-levels need --standards; "
+                 "nothing was written")
     req_chars, shown_syn = [], []   # characters of each request (context + every option), synonyms shown per option
     rows = []
     lengths = {source: [] for source in SOURCES}
@@ -515,6 +541,14 @@ def cmd_build(args):
                     s_state = state + blk
                     block_n[source] += 1
                     block_chars.append(len(blk))
+            if std is not None:     # this source's block: the picker's standards block for its first --standards-top codes
+                blk, k, left = cihi_block.standards_block(ranking[:args.standards_top], std, args.standards_max_chars)
+                if k:
+                    s_state = state + "\n\n" + blk
+                    block_n[source] += 1
+                    block_chars.append(len(blk))
+                    std_shown.append(k)
+                    std_left += left > 0
             if desc:
                 req_chars.append(len(s_state) + sum(len(c) + len(option_of[c]) + 6 for c in ranking))
                 if syn is not None:
@@ -586,7 +620,14 @@ def cmd_build(args):
             "rules_codes": len(rules["of"]), "rules_dated_left_out": n_dated,
             "rules_block_entities_per_source": block_n,
             "rules_block_chars_min_median_max": ([min(block_chars), statistics.median(block_chars), max(block_chars)]
-                                                 if block_chars else None)} if rules is not None else {})})
+                                                 if block_chars else None)} if rules is not None else {}),
+        **({"standards": str(Path(args.standards).resolve()), "standards_sha256": sha(args.standards),
+            "standards_levels": std_levels, "standards_max_chars": args.standards_max_chars,
+            "standards_top": args.standards_top, "standards_directions": len(std),
+            "standards_block_entities_per_source": block_n,
+            "standards_block_chars_min_median_max": ([min(block_chars), statistics.median(block_chars),
+                                                      max(block_chars)] if block_chars else None)}
+           if std is not None else {})})
     print(f"options: {'code + ' + option_text if desc else 'bare codes'}; {'whole lists' if top is None else f'top {top} per list'}")
     if origin:
         print(f"  lists: stage-1 {origin['stage1_model']} order from {origin['stage1_run']} for "
@@ -629,6 +670,16 @@ def cmd_build(args):
         print("  entities with a block: " + ", ".join(f"{s} {block_n[s]}/{len(data)}" for s in SOURCES))
         if bc:
             print(f"  block characters: median {statistics.median(bc):g}, p90 {bc[int(0.9 * (len(bc) - 1))]}, max {bc[-1]}")
+    if std is not None:
+        bc = sorted(block_chars)
+        print(f"standards: {len(std)} directions ({','.join(std_levels)}) from {args.standards}. After the context, the "
+              f"LLM picker's CIHI block for the retriever's first {args.standards_top} codes of each list, at most "
+              f"{args.standards_max_chars} characters:")
+        print("  entities with a block: " + ", ".join(f"{s} {block_n[s]}/{len(data)}" for s in SOURCES))
+        if bc:
+            print(f"  block characters: median {statistics.median(bc):g}, p90 {bc[int(0.9 * (len(bc) - 1))]}, max "
+                  f"{bc[-1]}; directions shown per list: median {statistics.median(std_shown):g}, max {max(std_shown)}; "
+                  f"lists with directions left out over the limit: {std_left} of {len(bc)} (all sources)")
     print(f"wrote {len(rows)} requests for {len(data)} entities ({sum(r['n_options'] for r in rows)} options in all) -> {out/'requests.jsonl'}")
 
 
@@ -981,6 +1032,14 @@ if __name__ == "__main__":
                    help="with --rules: the rules of the retriever's first K codes (default 20); the options are unchanged")
     b.add_argument("--rules-keep-dated", action="store_true",
                    help="with --rules: also show rules with an effective date (left out by default)")
+    b.add_argument("--standards", help="cihi_standards.jsonl (cihi_standards.py): after the context, the LLM picker's "
+                   "CIHI standards block for the retriever's first --standards-top codes of each list (not with --rules)")
+    b.add_argument("--standards-top", type=int, default=20, metavar="K",
+                   help="with --standards: the directions of the retriever's first K codes (default 20)")
+    b.add_argument("--standards-max-chars", type=int, default=6000,
+                   help="with --standards: the block's character limit (default 6000, as the LLM picker)")
+    b.add_argument("--standards-levels", default=",".join(cihi_block.LEVEL_ORDER),
+                   help="with --standards: hierarchy levels kept (default all: code,subcategory,category,block,chapter)")
     r = sub.add_parser("report"); r.add_argument("--run-dir", required=True)
     r.add_argument("--smoke", action="store_true", help="report the smoke-test predictions (written as *_smoke.csv/.md)")
     r.add_argument("--sources", type=parse_sources, default=None, metavar="'A B'",

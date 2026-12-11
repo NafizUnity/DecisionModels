@@ -28,9 +28,12 @@
 #   --orders original: only the retriever's order (default: original and shuf1); a later run without it adds shuf1.
 #   options: --models "DREX CLEF"  --sources "A B"  --orders original  --ks "1,3,5"  --gpu 1  --name my_run (under RESULTS_DIR, or a full path)  --conf FILE  --no-smoke
 #            --note  --max-note-chars N  --note-window B  --synonyms N  --synonym-pick fixed|match
-#            --data FILE  --prebuilt  --rules FILE  --rules-top K
+#            --data FILE  --prebuilt  --rules FILE  --rules-top K  --standards FILE
 #   --rules FILE (cihi_rules.py's jsonl): after the context, the coding rules of the codes among the retriever's first
 #   --rules-top (default 20) codes of each list, each rule once; lists with no such code are built as without it.
+#   --standards FILE (cihi_standards.py's jsonl; not with --rules): after the context, the LLM picker's CIHI standards
+#   block (cihi_block.py: all five levels, most specific first, at most 6000 characters) for the retriever's first 20
+#   codes of each list; lists with no direction are built as without it.
 #            --foreground  --report-only  --smoke-only (stop after the smoke test)  --smoke-n N (smoke sample of at least N)
 #
 # Paths (data, index, models, RESULTS_DIR) come from realdata.conf (run realdata_setup.sh first). The build runs in this terminal; the model runs then
@@ -41,7 +44,7 @@ set -Eeuo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ARGS=("$@")
 CONF="$HERE/realdata.conf"; DESC=0; TOP=""; NAME=""; GPU_ARG=""; MODELS_ARG=""; SMOKE=1; FOREGROUND=0; REPORT_ONLY=0
-SMOKE_ONLY=0; SMOKE_N=""; SOURCES_ARG=""; KS_ARG=""; ORDERS_ARG=""; NOTE=0; NOTE_CHARS=3000; NOTE_CHARS_SET=0; NOTE_WIN=""; SYN=""; SYN_PICK="fixed"; DATA_ARG=""; PREBUILT=0; RULES=""; RULES_TOP=""
+SMOKE_ONLY=0; SMOKE_N=""; SOURCES_ARG=""; KS_ARG=""; ORDERS_ARG=""; NOTE=0; NOTE_CHARS=3000; NOTE_CHARS_SET=0; NOTE_WIN=""; SYN=""; SYN_PICK="fixed"; DATA_ARG=""; PREBUILT=0; RULES=""; RULES_TOP=""; STANDARDS=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --desc) DESC=1; shift ;;
@@ -51,6 +54,7 @@ while [ $# -gt 0 ]; do
         --prebuilt) PREBUILT=1; shift ;;
         --rules) RULES="${2:?--rules needs a cihi_rules.jsonl}"; shift 2 ;;
         --rules-top) RULES_TOP="${2:?--rules-top needs K}"; shift 2 ;;
+        --standards) STANDARDS="${2:?--standards needs a cihi_standards.jsonl}"; shift 2 ;;
         --data) DATA_ARG="${2:?--data needs a ranking file}"; shift 2 ;;
         --synonyms) SYN="${2:?--synonyms needs a number}"; shift 2 ;;
         --synonym-pick) SYN_PICK="${2:?--synonym-pick needs fixed or match}"; shift 2 ;;
@@ -94,6 +98,13 @@ if [ -n "$RULES" ]; then
     RULES="$(cd "$(dirname "$RULES")" && pwd)/$(basename "$RULES")"
     [ "$PREBUILT" = 0 ] || stop "--prebuilt takes no build options (--rules)"
     [ -n "$NAME" ] || stop "--rules needs --name (a folder of its own)"
+fi
+if [ -n "$STANDARDS" ]; then
+    [ -z "$RULES" ] || stop "give --rules or --standards, not both"
+    [ -f "$STANDARDS" ] || stop "--standards: $STANDARDS not found"
+    STANDARDS="$(cd "$(dirname "$STANDARDS")" && pwd)/$(basename "$STANDARDS")"
+    [ "$PREBUILT" = 0 ] || stop "--prebuilt takes no build options (--standards)"
+    [ -n "$NAME" ] || stop "--standards needs --name (a folder of its own)"
 fi
 if [ -n "$RULES_TOP" ]; then
     [ -n "$RULES" ] || stop "--rules-top needs --rules"
@@ -189,7 +200,7 @@ fi
 # Stage 1 (this terminal): checks and build. Stage 2 (background): smoke test, full runs, report.
 if [ "${REALDATA_STAGE:-1}" = 1 ]; then
     if [ "$PREBUILT" = 1 ] && [ "$REPORT_ONLY" = 0 ]; then say "Run folder $RUN | prebuilt requests (hier_build.py) | models $RUN_MODELS | sources ${SOURCES_ARG:-all} | orders ${ORDERS_ARG:-all} | GPU $GPU"
-    else [ "$REPORT_ONLY" = 1 ] && say "Report only: $RUN | models $RUN_MODELS" || say "Run folder $RUN | options: $([ "$DESC" = 1 ] && echo "code + description" || echo "bare codes")$([ -n "$SYN" ] && echo " + up to $SYN synonyms ($SYN_PICK)" || true); $([ -n "$TOP" ] && echo "top $TOP" || echo "whole lists"); context: $([ "$NOTE" = 1 ] && { [ -n "$NOTE_WIN" ] && echo "note ($NOTE_WIN chars each side of the entity) + entity" || echo "note (first $NOTE_CHARS chars) + entity"; } || echo "entity text")$([ -n "$RULES" ] && echo " + coding rules (first ${RULES_TOP:-20} codes)" || true) | models $RUN_MODELS | sources ${SOURCES_ARG:-all} | orders ${ORDERS_ARG:-all} | GPU $GPU"; fi
+    else [ "$REPORT_ONLY" = 1 ] && say "Report only: $RUN | models $RUN_MODELS" || say "Run folder $RUN | options: $([ "$DESC" = 1 ] && echo "code + description" || echo "bare codes")$([ -n "$SYN" ] && echo " + up to $SYN synonyms ($SYN_PICK)" || true); $([ -n "$TOP" ] && echo "top $TOP" || echo "whole lists"); context: $([ "$NOTE" = 1 ] && { [ -n "$NOTE_WIN" ] && echo "note ($NOTE_WIN chars each side of the entity) + entity" || echo "note (first $NOTE_CHARS chars) + entity"; } || echo "entity text")$([ -n "$RULES" ] && echo " + coding rules (first ${RULES_TOP:-20} codes)" || true)$([ -n "$STANDARDS" ] && echo " + CIHI standards block (first 20 codes)" || true) | models $RUN_MODELS | sources ${SOURCES_ARG:-all} | orders ${ORDERS_ARG:-all} | GPU $GPU"; fi
     [ -d "$MODELS" ] || stop "models folder $MODELS not found: run bash realdata_setup.sh"
     if [ "$REPORT_ONLY" = 0 ] && [ "$PREBUILT" = 1 ]; then
         [ -f "$RUN/requests.jsonl" ] || stop "--prebuilt: $RUN has no requests.jsonl (make it with hier_build.py --out $RUN)"
@@ -211,7 +222,7 @@ if [ "${REALDATA_STAGE:-1}" = 1 ]; then
         if [ -f "$RUN/requests.jsonl" ]; then
             # reuse the build only if it was made from the same data, index, K and notes
             if ! verdict="$(DATA="$DATA" INDEX="$([ "$DESC" = 1 ] && echo "$INDEX" || true)" TOP="$TOP" \
-                    NOTES_FILE="$([ "$NOTE" = 1 ] && echo "$NOTES" || true)" NOTE_CHARS="$NOTE_CHARS" NOTE_WIN="$NOTE_WIN" SYN="$SYN" SYN_PICK="$SYN_PICK" RULES="$RULES" RULES_TOP="${RULES_TOP:-20}" "$PY" - "$RUN/build_meta.json" <<'PY'
+                    NOTES_FILE="$([ "$NOTE" = 1 ] && echo "$NOTES" || true)" NOTE_CHARS="$NOTE_CHARS" NOTE_WIN="$NOTE_WIN" SYN="$SYN" SYN_PICK="$SYN_PICK" RULES="$RULES" RULES_TOP="${RULES_TOP:-20}" STANDARDS="$STANDARDS" "$PY" - "$RUN/build_meta.json" <<'PY'
 import hashlib, json, os, sys
 from pathlib import Path
 meta_path = Path(sys.argv[1])
@@ -243,6 +254,9 @@ rules = os.environ["RULES"] or None
 if (meta.get("rules_sha256") is None) != (rules is None): problems.append("built " + ("without" if rules else "with") + " coding rules")
 elif rules and meta.get("rules_sha256") != sha(rules): problems.append("the rules file differs from the one it was built with")
 elif rules and meta.get("rules_top") != int(os.environ["RULES_TOP"]): problems.append(f"built with rules for the first {meta.get('rules_top')} codes, asked for {os.environ['RULES_TOP']}")
+standards = os.environ["STANDARDS"] or None
+if (meta.get("standards_sha256") is None) != (standards is None): problems.append("built " + ("without" if standards else "with") + " CIHI standards")
+elif standards and meta.get("standards_sha256") != sha(standards): problems.append("the standards file differs from the one it was built with")
 print("; ".join(problems) if problems else f"same inputs ({meta.get('requests')} requests)")
 sys.exit(1 if problems else 0)
 PY
@@ -258,6 +272,7 @@ PY
                 else build+=(--notes "$NOTES" --max-note-chars "$NOTE_CHARS"); fi
             fi
             [ -n "$RULES" ] && build+=(--rules "$RULES" --rules-top "${RULES_TOP:-20}")
+            [ -n "$STANDARDS" ] && build+=(--standards "$STANDARDS")
             say "Build: decision_eval.py build ${build[*]}"
             "$PY" decision_eval.py build "${build[@]}" || stop "build failed (see above; nothing was written)"
         fi

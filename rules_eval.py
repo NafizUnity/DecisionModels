@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""A run with coding rules (decision_eval.py build --rules) against the same build without them. Read-only.
+"""A run with coding rules (decision_eval.py build --rules) or CIHI standards (build --standards) against the same build
+without them. Read-only.
 
   python3 rules_eval.py parity --base BASE_RUN --rules-run RULES_RUN [--show 3]
   python3 rules_eval.py flips  --base BASE_RUN --rules-run RULES_RUN [--model DREX] [--sources "A"] [--examples 15]
@@ -19,6 +20,8 @@ with BASE's pick as the reference point:
   other codes only       rules only on other listed codes (the risky group for right picks)
 Then the rules behind the flips (a rule counts for a flip when it covers the reference, BASE's pick or the new pick) and
 the most frequent code pairs. Codes, counts and rule texts only. Standard library only.
+For a --standards run, a "rule" is a direction shown in the request's block (cihi_block.py's choice under the build's
+character limit), named by its title, level and sheet rows; it covers the listed codes in its "applies to".
 """
 import argparse
 import collections
@@ -30,7 +33,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import lh_core  # noqa: E402
-from decision_eval import RULES_HEADER, SOURCES, load_rules, plain, rules_block, sha  # noqa: E402
+import cihi_block  # noqa: E402
+from decision_eval import SOURCES, load_rules, plain, rules_block, sha  # noqa: E402
 from hier_build import load_run, ranked_keys, stop  # noqa: E402
 from run_decision_model import model_view, parse_sources, retriever_rankings  # noqa: E402
 
@@ -44,21 +48,50 @@ def read_requests(run):
     return {r["request_id"]: r for r in map(json.loads, open(p, encoding="utf8"))}
 
 
-def rules_of_run(run, override=None):
-    meta = json.loads((Path(run) / "build_meta.json").read_text())
-    if not meta.get("rules"):
-        stop(f"{run} was not built with --rules")
-    path = override or meta["rules"]
-    if not Path(path).is_file():
-        stop(f"the rules file {path} is not found (give --rules)")
-    if sha(path) != meta["rules_sha256"]:
-        stop(f"{path} differs from the rules file {run} was built with (sha256 in build_meta.json)")
-    rules_of, text, _ = load_rules(path, meta["rules_keep_dated"])
-    return meta, rules_of, text
+class Blocks:
+    """The block a run's build added, rebuilt from the file recorded in its build_meta.json (sha256 checked):
+    block(codes) -> (text appended to the context, number of rules/directions); covered(codes) -> {listed code: ids of the
+    rules/directions in the block that cover it}; text[id] -> its name; top: how many of the ranking's codes it reads."""
+
+    def __init__(self, run, override=None):
+        meta = json.loads((Path(run) / "build_meta.json").read_text())
+        self.kind = "rules" if meta.get("rules") else "standards" if meta.get("standards") else None
+        if self.kind is None:
+            stop(f"{run} was not built with --rules or --standards")
+        path = override or meta[self.kind]
+        if not Path(path).is_file():
+            stop(f"the {self.kind} file {path} is not found (give --rules)")
+        if sha(path) != meta[f"{self.kind}_sha256"]:
+            stop(f"{path} differs from the {self.kind} file {run} was built with (sha256 in build_meta.json)")
+        if self.kind == "rules":
+            self.rules_of, self.text, _ = load_rules(path, meta["rules_keep_dated"])
+            self.top, self.desc = meta["rules_top"], f"rules: {meta['rules_distinct']} distinct"
+        else:
+            self.rows = cihi_block.load_standards(path, meta["standards_levels"])
+            self.max_chars, self.top = meta["standards_max_chars"], meta["standards_top"]
+            self.desc, self.text = f"standards: {len(self.rows)} directions, at most {self.max_chars} characters", {}
+
+    def block(self, codes):
+        if self.kind == "rules":
+            return rules_block(codes, self.rules_of, self.text)
+        blk, k, _ = cihi_block.standards_block(codes, self.rows, self.max_chars)
+        return ("\n\n" + blk if k else ""), k
+
+    def covered(self, codes):
+        if self.kind == "rules":
+            return {c: set(self.rules_of.get(plain(c), ())) for c in codes if self.rules_of.get(plain(c))}
+        out = collections.defaultdict(set)
+        for d in cihi_block.select_standards(codes, self.rows, self.max_chars):
+            if d["shown"]:
+                rid = f"{d['title']} ({d['level']} level; sheet rows {','.join(map(str, d['sheet_rows']))})"
+                self.text[rid] = rid
+                for c in d["applies_to"]:
+                    out[c].add(rid)
+        return dict(out)
 
 
 def cmd_parity(args):
-    meta, rules_of, text = rules_of_run(args.rules_run, args.rules)
+    blocks = Blocks(args.rules_run, args.rules)
     base, new = read_requests(args.base), read_requests(args.rules_run)
     missing = sorted(set(new) - set(base))
     if missing:
@@ -73,7 +106,7 @@ def cmd_parity(args):
             c["other field differs"] += 1
             bad.append(i)
             continue
-        blk, k = rules_block(rankings[(r["entity_id"], r["source"])][:meta["rules_top"]], rules_of, text)
+        blk, k = blocks.block(rankings[(r["entity_id"], r["source"])][:blocks.top])
         if st_new == st_base:
             c["no block, identical" if not k else "block expected, none found"] += 1
             if k:
@@ -82,12 +115,12 @@ def cmd_parity(args):
             c["base context + expected block"] += 1
             if shown < args.show and r["order"] == "original":
                 shown += 1
-                print(f"--- {r['source']} (block {len(blk)} characters, {k} rules)\n{blk.strip()}\n")
+                print(f"--- {r['source']} (block {len(blk)} characters, {k} {blocks.kind})\n{blk.strip()}\n")
         else:
             c["context differs otherwise"] += 1
             bad.append(i)
     print(f"parity: {len(new)} requests of {Path(args.rules_run).name} vs {Path(args.base).name} "
-          f"(rules: {meta['rules_distinct']} distinct, first {meta['rules_top']} codes)")
+          f"({blocks.desc}, first {blocks.top} codes)")
     for k_, v in c.most_common():
         print(f"  {k_:<32} {v}")
     print("PASS" if not bad else f"FAIL: {len(bad)} request(s), first: {bad[:5]}")
@@ -103,7 +136,7 @@ def mcnemar(b, c):
 
 
 def cmd_flips(args):
-    meta, rules_of, text = rules_of_run(args.rules_run, args.rules)
+    blocks = Blocks(args.rules_run, args.rules)
     bm, breqs, bpreds, _, _ = load_run(Path(args.base).resolve(), args.model)
     nm, nreqs, npreds, _, _ = load_run(Path(args.rules_run).resolve(), args.model)
     limit = lh_core.MODELS_INFO[args.model]["max_options"]
@@ -126,10 +159,7 @@ def cmd_flips(args):
                 continue
             gt = r["gt_code"]
             pb, pn = top1(breqs[i], bpreds[i], rank_b), top1(r, npreds[i], rank_n)
-            covered = collections.defaultdict(set)   # code in the block -> its rules
-            for c in rank_n[(r["entity_id"], s)][:meta["rules_top"]]:
-                covered[c] = set(rules_of.get(plain(c), ()))
-            covered = {c: v for c, v in covered.items() if v}
+            covered = blocks.covered(rank_n[(r["entity_id"], s)][:blocks.top])   # code in the block -> its rules
             ref_c, pick_c = gt in covered, pb in covered
             grp = ("no block" if not covered else "ref + pick covered" if ref_c and pick_c and gt != pb
                    else "ref covered only" if ref_c else "pick covered only" if pick_c else "other codes only")
@@ -162,7 +192,7 @@ def cmd_flips(args):
         if cnt:
             print(f"\n  rules behind the {name} requests (also counted: the other side):")
             for rid, m in cnt.most_common(args.examples):
-                t = " ".join(text[rid].split())
+                t = " ".join(blocks.text[rid].split())
                 print(f"    {name} {m:3d} / {'broken' if name == 'fixed' else 'fixed'} {other[rid]:3d}  "
                       f"{t[:100]}{'...' if len(t) > 100 else ''}")
     for name, cnt, arrow in (("fixed", pair_fx, "reference <- base pick"), ("broken", pair_br, "reference -> new pick")):
