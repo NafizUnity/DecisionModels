@@ -122,8 +122,15 @@ def main():
     widths = [max(len(t[i]) for t in table) for i in range(len(head))]
     text = ["  ".join(c.ljust(w) for c, w in zip(t, widths)) for t in table]
     text.insert(1, "  ".join("-" * w for w in widths))
-    note = ("none" if s["note"] == "none" else f"the first {s['max_note_chars']} characters of each entity's note"
-            if s["note"] == "first" else f"{s['note_window']} characters each side of the mention (the DM's note-window cut)")
+    if s["note"] == "first":
+        note = f"the first {s['max_note_chars']} characters of each entity's note"
+    elif s["note"] == "window":
+        note = f"{s['note_window']} characters each side of the mention (the DM's note-window cut)"
+    elif s["note"] == "full":
+        note = "the whole note" + (f", cut to {s['note_cap'] // 2} characters each side of the mention when longer "
+                                   f"than {s['note_cap']}" if s.get("note_cap") else "")
+    else:
+        note = "none"
     llm = Path(s["llm_model"])   # an HF cache snapshot folder is named by its commit: show the repo and commit instead
     llm = (f"{llm.parent.parent.name.removeprefix('models--').replace('--', '/')} @ {llm.name[:12]}"
            if llm.parent.name == "snapshots" else llm.name)
@@ -146,6 +153,11 @@ def main():
             f"{c['source']}/{c['dm']}: {'/'.join(map(str, c['window_chars_min_median_max']))}"
             for c in meta["counts"] if c.get("window_chars_min_median_max"))
             + f". Check against the DM's own note window: {meta.get('dm_window_parity', 'not recorded')}")
+    if s["note"] == "full":
+        notes.append("Note characters min/median/max: " + ", ".join(
+            f"{c['source']}/{c['dm']}: {'/'.join(map(str, c['note_chars_min_median_max']))} "
+            f"(cut to a window: {c.get('notes_cut_to_window', 0)})"
+            for c in meta["counts"] if c.get("note_chars_min_median_max")))
     if s["note"] != "none":
         bad = [c for c in meta["counts"] if c.get("span_mismatch")]
         if bad:
