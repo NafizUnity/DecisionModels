@@ -67,7 +67,7 @@ class Adapter:
                                            local_files_only=True, max_length=self.max_tokens)
         if self.model.max_length != self.max_tokens or self.model.batch_size != 1 or self.model.permutation_average:
             raise EnvironmentMismatch("the runtime did not take max_length / batch_size 1 / single order")
-        diff = self._self_check()
+        diff = self._self_check()   # stops the run if the obvious made-up answer does not win
         lh_core.log(f"OSLER: loaded {self.model.model_name} | input limit {self.model.max_length} tokens | batch 1 | "
                     f"choice temperature {self.model.temperatures.get('choice', self.model.temperature)} | fast path: "
                     f"{'on' if self.model.fast is not None else 'off (' + str(self.model.fast_skipped) + ')'} | "
@@ -92,6 +92,11 @@ class Adapter:
         first, second = self._answer(state, question), self._answer(state, question)
         if list(first) != list(question["criteria"]) or abs(sum(first.values()) - 1) > 1e-4:
             raise EnvironmentMismatch(f"self-check: unexpected answer keys or sum {list(first)}")
+        # the obvious answer must win clearly: a model whose forward pass is broken in this env (attention backend,
+        # kernels, weights) still returns well-formed probabilities, so form checks alone pass (seen 2026-12-13)
+        if max(first, key=first.get) != "E119" or first["E119"] < 0.5:
+            raise EnvironmentMismatch("self-check: Osler does not pick the obvious option (p(E119) "
+                                      f"{first['E119']:.3f}); the model does not work in this env, see osler_check.py")
         diff = max(abs(first[k] - second[k]) for k in first)
         if diff > 1e-4:
             raise EnvironmentMismatch(f"self-check: the same request gave different probabilities (max diff {diff:.1e})")
