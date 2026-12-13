@@ -144,8 +144,8 @@ fi
 if [ -n "$SMOKE_N" ] && ! [[ "$SMOKE_N" =~ ^[0-9]+$ && "$SMOKE_N" -ge 1 ]]; then stop "--smoke-n must be a whole number of 1 or more"; fi
 if [ "$SMOKE_ONLY" = 1 ] && { [ "$SMOKE" = 0 ] || [ "$REPORT_ONLY" = 1 ]; }; then stop "--smoke-only cannot be combined with --no-smoke or --report-only"; fi
 for m in $RUN_MODELS; do
-    [[ "$m" =~ ^(ELEPHANT|CLEF|DREX|BIODECISION|MEDDECIDER27|MEDDECIDER31)$ ]] \
-        || stop "unknown model $m (ELEPHANT, CLEF, DREX, BIODECISION, MEDDECIDER27, MEDDECIDER31)"
+    [[ "$m" =~ ^(ELEPHANT|CLEF|DREX|BIODECISION|MEDDECIDER27|MEDDECIDER31|OSLER)$ ]] \
+        || stop "unknown model $m (ELEPHANT, CLEF, DREX, BIODECISION, MEDDECIDER27, MEDDECIDER31, OSLER)"
 done
 
 # ---- the same clean shell as realdata_setup.sh, offline ---------------------------------------------------------------

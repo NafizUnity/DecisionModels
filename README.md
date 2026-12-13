@@ -1,7 +1,9 @@
 # RealData: decision models on retrieval rankings
 
 Runs Elephant-1, Clef and Drex Max (general decision models) and BioDecision v2 4B, MedDecider-27B and MedDecider-31B
-(medical decision models) as ICD-10-CA code pickers. No clinical notes, bare codes as options.
+(medical decision models) as ICD-10-CA code pickers. Osler-9B (`OSLER`, abhinand/Osler-9B, a d3 decision model on
+Qwen3.5-9B) takes Drex's request format; its env `realdata-osler` is a copy of `realdata-drex` with
+flash-linear-attention 0.5.2 (`setup/setup_osler.sh`; set up DREX first), and it is not in the default RUN_MODELS. No clinical notes, bare codes as options.
 The context is the entity text plus its expansion from `query_text`. Each request gives a model **every code in one
 source's ranking** (or its first K with `--top K`); top-k is then read from the model's own probabilities
 (hit@1, 3, 5, 10, ... up to K, and MRR) and compared with the retriever's ranking of the same list. 7 ranking sources, in
@@ -12,6 +14,7 @@ How many options a model can score is fixed by its own code (`max_options` in `l
 | Model | Most options per request | Why |
 |---|---|---|
 | Elephant-1, Clef, Drex Max | 255 | built for long option lists |
+| Osler-9B | 255 | its 255-way answer-letter readout (`d3_format.MAX_OPTIONS`) |
 | BioDecision v2 4B | 24 | its letters A-X (`biodecision_server.LETTERS`) |
 | MedDecider-27B, MedDecider-31B | 10 | its letters A-J (`meddecider_infer.LETTERS`; model cards: "2 to 10 answer options") |
 

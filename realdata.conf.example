@@ -28,6 +28,7 @@ NOTES="/path/to/notes.jsonl"
 RESULTS_DIR="$HOME/DecisionModels/RealData/results"
 
 # Physical GPU index to run on, the models to run (in this order) and the smoke-test sample (every Nth request).
+# Also available: OSLER (abhinand/Osler-9B; its env is a copy of realdata-drex, so set up DREX first).
 GPU=0
 RUN_MODELS="ELEPHANT DREX CLEF BIODECISION MEDDECIDER27 MEDDECIDER31"
 SMOKE_STRIDE=100

@@ -45,6 +45,9 @@ MODELS_INFO = {
     "MEDDECIDER31": {"env": "realdata-med", "file": "model_meddecider.py", "repo": "lion-ai/MedDecider-31B",
                      "weights_dir": "meddecider-31b", "base_repo": "google/gemma-4-31b-it", "base_dir": "gemma-4-31b-it",
                      "min_vram_gb": 66, "python": "3.12", "max_options": 10, "label": "MedDecider-31B"},
+    # Osler-9B: a d3 code-readout decision model (Qwen3.5-9B); same request format as Drex, 255-way readout
+    "OSLER": {"env": "realdata-osler", "file": "model_osler.py", "repo": "abhinand/Osler-9B",
+              "weights_dir": "osler-9b", "min_vram_gb": 24, "python": "3.12", "max_options": 255, "label": "Osler-9B"},
 }
 TASKS = ("task1", "task23")
 # Name of the one question in each record. Clef writes it into its input ("ID: <name>"), so it is a neutral task name.

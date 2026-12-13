@@ -83,14 +83,15 @@ find_conda() {
 
 # as lh_core.MODELS_INFO; the three medical models share one env, realdata-med (setup/setup_med.sh)
 declare -A ENV_OF=([ELEPHANT]=realdata-elephant [CLEF]=realdata-clef [DREX]=realdata-drex
-                   [BIODECISION]=realdata-med [MEDDECIDER27]=realdata-med [MEDDECIDER31]=realdata-med)
+                   [BIODECISION]=realdata-med [MEDDECIDER27]=realdata-med [MEDDECIDER31]=realdata-med [OSLER]=realdata-osler)
 declare -A WDIR=([ELEPHANT]=elephant-1 [CLEF]=clef [DREX]=drex-max-v1
-                 [BIODECISION]=biodecision-v2-4b [MEDDECIDER27]=meddecider-27b [MEDDECIDER31]=meddecider-31b)
+                 [BIODECISION]=biodecision-v2-4b [MEDDECIDER27]=meddecider-27b [MEDDECIDER31]=meddecider-31b [OSLER]=osler-9b)
 declare -A REPO=([ELEPHANT]=baselabs/elephant-1 [CLEF]=Cloudflare/clef [DREX]=nace-ai/drex-max-v1
-                 [BIODECISION]=lighteternal/biodecision-v2-4b [MEDDECIDER27]=lion-ai/MedDecider-27B [MEDDECIDER31]=lion-ai/MedDecider-31B)
+                 [BIODECISION]=lighteternal/biodecision-v2-4b [MEDDECIDER27]=lion-ai/MedDecider-27B [MEDDECIDER31]=lion-ai/MedDecider-31B
+                 [OSLER]=abhinand/Osler-9B)
 declare -A BASE_REPO=([MEDDECIDER27]=Qwen/Qwen3.8-27B [MEDDECIDER31]=google/gemma-4-31b-it)   # MedDecider: LoRA adapter + base model
 declare -A BASE_DIR=([MEDDECIDER27]=qwen3.8-27b [MEDDECIDER31]=gemma-4-31b-it)
-GENERAL_MODELS="ELEPHANT CLEF DREX"; ALL_MODELS="$GENERAL_MODELS BIODECISION MEDDECIDER27 MEDDECIDER31"
+GENERAL_MODELS="ELEPHANT CLEF DREX"; ALL_MODELS="$GENERAL_MODELS BIODECISION MEDDECIDER27 MEDDECIDER31 OSLER"
 lock() { "$PYB" -c 'import json,sys; print(json.load(open(sys.argv[1]))["models"][sys.argv[2]].get(sys.argv[3], ""))' \
            "$HERE/revisions.lock.json" "$1" "$2"; }
 env_python() {
@@ -158,6 +159,11 @@ elif m == "CLEF":
 elif m == "DREX":
     sys.path.insert(0, os.path.join(models, "drex-decision-models"))
     from drex_max.model import DecisionModel  # noqa: F401
+elif m == "OSLER":   # its runtime ships inside the checkpoint
+    import fla  # noqa: F401
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, os.path.join(models, "osler-9b"))
+    import d3_runtime  # noqa: F401
 else:   # BIODECISION, MEDDECIDER27, MEDDECIDER31: the model repo's own inference module
     import peft, fla  # noqa: F401,E401
     folder = {"BIODECISION": "biodecision-v2-4b", "MEDDECIDER27": "meddecider-27b", "MEDDECIDER31": "meddecider-31b"}[m]
@@ -234,6 +240,8 @@ if [ "$NEED_MINIFORGE" = 1 ] || [ ${#TODO[@]} -gt 0 ]; then
                       echo "      prefix.dev, conda.anaconda.org      Python 3.12"
                       echo "      pypi.org                            PyTorch, transformers 5.17.0 and pinned packages"
                       echo "      github.com                          drex-decision-models runtime (pinned commit)" ;;
+            OSLER)    echo "    for OSLER (env realdata-osler, a copy of realdata-drex; needs DREX set up first):"
+                      echo "      pypi.org                            flash-linear-attention 0.5.2 (Osler's pin)" ;;
             BIODECISION|MEDDECIDER27|MEDDECIDER31)
                       [ "$med_listed" = 1 ] && continue; med_listed=1
                       meds=""; for x in "${TODO[@]}"; do [[ "$x" =~ ^(BIODECISION|MEDDECIDER27|MEDDECIDER31)$ ]] && meds+="$x "; done
