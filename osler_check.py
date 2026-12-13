@@ -3,12 +3,16 @@
 Runs the same adapter the real runs use (model_osler.py or model_drex.py: same loading, same request format) on
 made-up coding questions whose answer is obvious: 6 short diagnosis statements, lists of 10 to 255 options, and the
 right option first, in the middle or last. Options are real ICD-10 codes with their usual descriptions (a fixed pool
-of 60); lists longer than 60 are padded with numbered "Other condition" options.
+of 60); lists longer than 60 are padded with numbered "Other condition" options. With --index, every wrong option is
+instead a random code from the code index (no padding; codes in the six answers' own and related categories left out),
+and the answers take the index's code format and descriptions.
 
   --model OSLER | DREX   Drex is the control: it reads the same lists (one run per conda env).
   --no-fla               block flash-linear-attention before transformers loads, so the Gated DeltaNet layers run
                          transformers' PyTorch reference (slow): tells a kernel problem from a model limit.
   --lengths 60,70,...    the list lengths to try (default: 10 to 255).
+  --index INDEX          draw wrong options from the code index (icd_snomed_index.jsonl, INDEX in realdata.conf): no
+                         made-up padding past 60 options. Prints a few wrong picks with their descriptions.
   --context-words N      put about N words of made-up, unrelated clinical text before each statement (as a long note
                          does): tells a limit on the number of options from a limit on prompt length.
 
@@ -83,14 +87,41 @@ def context(words, rng):
     return " ".join(out)
 
 
-def question_for(gold, n, where, rng):
+# categories (first 3 characters, no dot) left out of --index draws: the six answers' own and close relatives
+RELATED = {"E10", "E11", "E12", "E13", "E14", "O24", "I10", "I11", "I12", "I13", "I15", "J45", "J46", "N39", "N30",
+           "K35", "K36", "K37", "S72", "S79", "M84"}
+
+
+def load_index(path):
+    """The index's codes and descriptions (decision_eval.load_descriptions), the six answers in the index's format,
+    and the pool of wrong options: every other code outside RELATED."""
+    import decision_eval
+    desc = decision_eval.load_descriptions(path)
+    plain = {c.replace(".", ""): c for c in desc}
+    dotted = sum("." in c for c in desc) > len(desc) / 2
+    golds = {}
+    for _, g in CASES:
+        c = plain.get(g) or (f"{g[:3]}.{g[3:]}" if dotted and len(g) > 3 else g)
+        golds[g] = (c, desc.get(c, POOL[g]))
+    pool = sorted(c for c in desc if c.replace(".", "")[:3] not in RELATED)
+    return desc, golds, pool
+
+
+def question_for(gold, n, where, rng, index=None):
+    if index is not None:
+        desc, golds, pool = index
+        code, text = golds[gold]
+        items = [(c, desc[c]) for c in rng.sample(pool, n - 1)]
+        pos = {"first": 0, "middle": (n - 1) // 2, "last": n - 1}[where]
+        items.insert(pos, (code, text))
+        return {"type": "choice", "instructions": QUESTION, "criteria": dict(items)}, pos, code
     others = [c for c in POOL if c != gold]
     rng.shuffle(others)
     items = [(c, POOL[c]) for c in others[: n - 1]]
     items += [(f"Z{990 + i // 100}{i % 100:02d}", f"Other condition, number {i + 1}") for i in range(n - 1 - len(items))]
     pos = {"first": 0, "middle": (n - 1) // 2, "last": n - 1}[where]
     items.insert(pos, (gold, POOL[gold]))
-    return {"type": "choice", "instructions": QUESTION, "criteria": dict(items)}, pos
+    return {"type": "choice", "instructions": QUESTION, "criteria": dict(items)}, pos, gold
 
 
 def main():
@@ -99,6 +130,7 @@ def main():
     ap.add_argument("--project-dir", required=True, help="the models folder (MODELS in realdata.conf)")
     ap.add_argument("--no-fla", action="store_true", help="run the Gated DeltaNet layers without flash-linear-attention")
     ap.add_argument("--lengths", default=",".join(map(str, LENGTHS)), help="comma-separated list lengths (2-255)")
+    ap.add_argument("--index", help="code index (icd_snomed_index.jsonl): wrong options drawn from it, no padding")
     ap.add_argument("--context-words", type=int, default=0, help="words of made-up filler before each statement")
     ap.add_argument("--gpu", default="0")
     args = ap.parse_args()
@@ -109,6 +141,10 @@ def main():
         sys.modules["fla"] = None
     import importlib
     import lh_core
+    index = load_index(args.index) if args.index else None
+    if index:
+        print(f"options from {args.index}: {len(index[2])} codes to draw from; answers as "
+              f"{', '.join(c for c, _ in index[1].values())}")
     adapter_mod = importlib.import_module(lh_core.MODELS_INFO[args.model]["file"][:-3])
     spec = {"config": {"max_tokens": 16000, "seed": 0}, "device": f"cuda:{args.gpu}",
             "project_dir": str(Path(args.project_dir).expanduser())}
@@ -118,25 +154,29 @@ def main():
     if args.model == "OSLER":
         print(f"kernels: {adapter.model.kernels}")
 
-    tag = f"{args.model}{' no-fla' if args.no_fla else ''}{f' ctx{args.context_words}' if args.context_words else ''}"
+    tag = (f"{args.model}{' no-fla' if args.no_fla else ''}{' index' if index else ''}"
+           f"{f' ctx{args.context_words}' if args.context_words else ''}")
     rng, rows = random.Random(0), []
     for n in lengths:
         for state, gold in CASES:
             for where in ("first", "middle", "last"):
-                question, pos = question_for(gold, n, where, rng)
+                question, pos, right = question_for(gold, n, where, rng, index)
                 note = context(args.context_words, rng)
                 record = {"state": f"{note}\n\n{state}" if note else state, "questions": {lh_core.QUESTION_ID: question}}
                 p = adapter.predict(record)
                 keys = list(question["criteria"])
                 top = max(p, key=p.get)
-                rows.append({"n": n, "where": where, "right": top == gold, "p": p[gold],
-                             "wrong_pos": None if top == gold else keys.index(top) + 1})
+                rows.append({"n": n, "where": where, "right": top == right, "p": p[right],
+                             "wrong_pos": None if top == right else keys.index(top) + 1,
+                             "pick": None if top == right else f"{right} -> {top}: {question['criteria'][top]}"})
         cell = [r for r in rows if r["n"] == n]
         by = {w: sum(r["right"] for r in cell if r["where"] == w) for w in ("first", "middle", "last")}
         wrong = sorted(r["wrong_pos"] for r in cell if r["wrong_pos"])
         print(f"{tag} | {n:>3} options | right: first {by['first']}/6, "
               f"middle {by['middle']}/6, last {by['last']}/6 | mean p(right) {statistics.mean(r['p'] for r in cell):.3f}"
               f" | wrong picks at positions {wrong if wrong else '-'}", flush=True)
+        for r in [r for r in cell if r["pick"]][:3]:
+            print(f"    e.g. {r['where']}: {r['pick'][:110]}")
     total = sum(r["right"] for r in rows)
     print(f"\n{tag}: {total}/{len(rows)} right overall")
 
