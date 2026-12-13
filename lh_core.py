@@ -27,7 +27,9 @@ from pathlib import Path
 # ----------------------------------------------------------------------------------------------------------------------
 # max_options: the most options one request may hold. The general models take 255; the medical models read the logits
 # of fixed option letters, so their own inference code caps them: MedDecider "ABCDEFGHIJ" (10, model cards: "2 to 10
-# answer options"), BioDecision "A..X" (24, biodecision_server.LETTERS).
+# answer options"), BioDecision "A..X" (24, biodecision_server.LETTERS). Osler-9B: its readout has 255 labels, but on made-up
+# obvious questions (osler_check.py, gpu03 2026-12-13) it was right 18/18 up to 60 options and failed with 120 and 255
+# (same with flash-linear-attention blocked; Drex 18/18 at every length), so it reads the retriever's first 60 codes.
 MODELS_INFO = {
     "ELEPHANT": {"env": "realdata-elephant", "file": "model_elephant.py", "repo": "baselabs/elephant-1",
                  "weights_dir": "elephant-1", "min_vram_gb": 22, "python": "3.11", "max_options": 255, "label": "Elephant-1"},
@@ -47,7 +49,7 @@ MODELS_INFO = {
                      "min_vram_gb": 66, "python": "3.12", "max_options": 10, "label": "MedDecider-31B"},
     # Osler-9B: a d3 code-readout decision model (Qwen3.5-9B); same request format as Drex, 255-way readout
     "OSLER": {"env": "realdata-osler", "file": "model_osler.py", "repo": "abhinand/Osler-9B",
-              "weights_dir": "osler-9b", "min_vram_gb": 24, "python": "3.12", "max_options": 255, "label": "Osler-9B"},
+              "weights_dir": "osler-9b", "min_vram_gb": 24, "python": "3.12", "max_options": 60, "label": "Osler-9B"},
 }
 TASKS = ("task1", "task23")
 # Name of the one question in each record. Clef writes it into its input ("ID: <name>"), so it is a neutral task name.

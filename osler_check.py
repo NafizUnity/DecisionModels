@@ -8,6 +8,9 @@ of 60); lists longer than 60 are padded with numbered "Other condition" options.
   --model OSLER | DREX   Drex is the control: it reads the same lists (one run per conda env).
   --no-fla               block flash-linear-attention before transformers loads, so the Gated DeltaNet layers run
                          transformers' PyTorch reference (slow): tells a kernel problem from a model limit.
+  --lengths 60,70,...    the list lengths to try (default: 10 to 255).
+  --context-words N      put about N words of made-up, unrelated clinical text before each statement (as a long note
+                         does): tells a limit on the number of options from a limit on prompt length.
 
 Prints one line per list length (right answers by position of the right option, mean p(right), and where the wrong
 picks sat), then a summary.
@@ -61,6 +64,23 @@ CASES = [  # (statement, the obvious code)
 ]
 QUESTION = "Which ICD-10-CA code best matches the diagnosis described above?"
 LENGTHS = (10, 20, 26, 27, 30, 45, 60, 120, 255)
+FILLER = [  # made-up, unrelated to every case's diagnosis (no data from any dataset)
+    "Vital signs were stable on the ward.", "The patient ate breakfast and walked in the corridor.",
+    "Skin was warm and dry with no rash.", "Pupils were equal and reactive to light.",
+    "Family visited in the afternoon.", "Physiotherapy reviewed mobility and gait.",
+    "No new medications were started today.", "The patient slept well overnight.",
+    "Bowel sounds were present in all quadrants.", "Discharge planning was discussed with the social worker.",
+]
+
+
+def context(words, rng):
+    """About `words` words of shuffled filler sentences, or '' for none."""
+    out, n = [], 0
+    while n < words:
+        line = rng.choice(FILLER)
+        out.append(line)
+        n += len(line.split())
+    return " ".join(out)
 
 
 def question_for(gold, n, where, rng):
@@ -78,8 +98,13 @@ def main():
     ap.add_argument("--model", required=True, choices=("OSLER", "DREX"))
     ap.add_argument("--project-dir", required=True, help="the models folder (MODELS in realdata.conf)")
     ap.add_argument("--no-fla", action="store_true", help="run the Gated DeltaNet layers without flash-linear-attention")
+    ap.add_argument("--lengths", default=",".join(map(str, LENGTHS)), help="comma-separated list lengths (2-255)")
+    ap.add_argument("--context-words", type=int, default=0, help="words of made-up filler before each statement")
     ap.add_argument("--gpu", default="0")
     args = ap.parse_args()
+    lengths = [int(x) for x in args.lengths.split(",") if x.strip()]
+    if not lengths or min(lengths) < 2 or max(lengths) > 255:
+        sys.exit("--lengths: list lengths must be between 2 and 255")
     if args.no_fla:   # before anything imports transformers: find_spec('fla') -> None, import fla -> ImportError
         sys.modules["fla"] = None
     import importlib
@@ -93,12 +118,14 @@ def main():
     if args.model == "OSLER":
         print(f"kernels: {adapter.model.kernels}")
 
+    tag = f"{args.model}{' no-fla' if args.no_fla else ''}{f' ctx{args.context_words}' if args.context_words else ''}"
     rng, rows = random.Random(0), []
-    for n in LENGTHS:
+    for n in lengths:
         for state, gold in CASES:
             for where in ("first", "middle", "last"):
                 question, pos = question_for(gold, n, where, rng)
-                record = {"state": state, "questions": {lh_core.QUESTION_ID: question}}
+                note = context(args.context_words, rng)
+                record = {"state": f"{note}\n\n{state}" if note else state, "questions": {lh_core.QUESTION_ID: question}}
                 p = adapter.predict(record)
                 keys = list(question["criteria"])
                 top = max(p, key=p.get)
@@ -107,11 +134,11 @@ def main():
         cell = [r for r in rows if r["n"] == n]
         by = {w: sum(r["right"] for r in cell if r["where"] == w) for w in ("first", "middle", "last")}
         wrong = sorted(r["wrong_pos"] for r in cell if r["wrong_pos"])
-        print(f"{args.model}{' no-fla' if args.no_fla else ''} | {n:>3} options | right: first {by['first']}/6, "
+        print(f"{tag} | {n:>3} options | right: first {by['first']}/6, "
               f"middle {by['middle']}/6, last {by['last']}/6 | mean p(right) {statistics.mean(r['p'] for r in cell):.3f}"
               f" | wrong picks at positions {wrong if wrong else '-'}", flush=True)
     total = sum(r["right"] for r in rows)
-    print(f"\n{args.model}{' no-fla' if args.no_fla else ''}: {total}/{len(rows)} right overall")
+    print(f"\n{tag}: {total}/{len(rows)} right overall")
 
 
 if __name__ == "__main__":

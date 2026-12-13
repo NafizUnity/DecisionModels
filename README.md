@@ -14,7 +14,7 @@ How many options a model can score is fixed by its own code (`max_options` in `l
 | Model | Most options per request | Why |
 |---|---|---|
 | Elephant-1, Clef, Drex Max | 255 | built for long option lists |
-| Osler-9B | 255 | its 255-way answer-letter readout (`d3_format.MAX_OPTIONS`) |
+| Osler-9B | 60 | its readout has 255 labels, but it fails on longer lists: right 18/18 on made-up obvious questions up to 60 options, wrong with 120 and 255 (`osler_check.py`) |
 | BioDecision v2 4B | 24 | its letters A-X (`biodecision_server.LETTERS`) |
 | MedDecider-27B, MedDecider-31B | 10 | its letters A-J (`meddecider_infer.LETTERS`; model cards: "2 to 10 answer options") |
 
