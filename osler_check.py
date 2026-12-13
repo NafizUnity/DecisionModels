@@ -1,46 +1,57 @@
-"""Does Osler-9B answer obvious questions right in this env? Made-up requests only (no data, no patient text).
+"""Can a decision model find an obvious code in long option lists? Made-up requests only (no data, no patient text).
 
-Loads the checkpoint's own d3_runtime.D3 exactly as model_osler.py does (max_length 16000, batch 1, local folder) and
-asks made-up coding questions whose answer is obvious, with the right option at different positions and lists of 3 to
-120 options. Each case runs under three attention-backend settings of PyTorch's SDPA:
-  default    whatever PyTorch picks (on recent NVIDIA GPUs this can be cuDNN attention);
-  no_cudnn   cuDNN attention switched off (what Drex's own runtime does: torch.backends.cuda.enable_cudnn_sdp(False));
-  math       the plain reference implementation only (slow, but no fused kernel).
-A working model puts most probability on the obvious option. Prints one line per case and setting, then a verdict.
+Runs the same adapter the real runs use (model_osler.py or model_drex.py: same loading, same request format) on
+made-up coding questions whose answer is obvious: 6 short diagnosis statements, lists of 10 to 255 options, and the
+right option first, in the middle or last. Options are real ICD-10 codes with their usual descriptions (a fixed pool
+of 60); lists longer than 60 are padded with numbered "Other condition" options.
 
+  --model OSLER | DREX   Drex is the control: it reads the same lists (one run per conda env).
+  --no-fla               block flash-linear-attention before transformers loads, so the Gated DeltaNet layers run
+                         transformers' PyTorch reference (slow): tells a kernel problem from a model limit.
+
+Prints one line per list length (right answers by position of the right option, mean p(right), and where the wrong
+picks sat), then a summary.
+
+    cd ~/DecisionModels/RealData
     env -u PYTHONPATH -u PYTHONHOME PYTHONNOUSERSITE=1 ~/DecisionModels/miniforge3/envs/realdata-osler/bin/python \
-        osler_check.py --weights ~/DecisionModels/models/osler-9b
+        osler_check.py --model OSLER --project-dir ~/DecisionModels/models
 """
 import argparse
-import importlib
 import random
+import statistics
 import sys
 from pathlib import Path
 
-# made-up option pool: real ICD-10-CA style codes with their usual descriptions (no data from any dataset)
-POOL = {
-    "E119": "Type 2 diabetes mellitus without complications",
-    "I10": "Essential (primary) hypertension",
-    "J459": "Asthma, unspecified",
-    "N390": "Urinary tract infection, site not specified",
-    "J189": "Pneumonia, unspecified",
-    "I489": "Atrial fibrillation and atrial flutter, unspecified",
-    "K359": "Acute appendicitis, unspecified",
-    "M545": "Low back pain",
-    "F329": "Depressive episode, unspecified",
-    "G439": "Migraine, unspecified",
-    "D649": "Anaemia, unspecified",
-    "E039": "Hypothyroidism, unspecified",
-    "K219": "Gastro-oesophageal reflux disease without oesophagitis",
-    "N189": "Chronic kidney disease, unspecified",
-    "I500": "Congestive heart failure",
-    "J449": "Chronic obstructive pulmonary disease, unspecified",
-    "S7200": "Fracture of neck of femur, closed",
-    "A099": "Gastroenteritis and colitis of unspecified origin",
-    "L039": "Cellulitis, unspecified",
-    "R509": "Fever, unspecified",
+POOL = {   # real ICD-10 codes, usual descriptions; a made-up option pool (no data from any dataset)
+    "E119": "Type 2 diabetes mellitus without complications", "I10": "Essential (primary) hypertension",
+    "J459": "Asthma, unspecified", "N390": "Urinary tract infection, site not specified",
+    "K359": "Acute appendicitis, unspecified", "S7200": "Fracture of neck of femur, closed",
+    "J189": "Pneumonia, unspecified", "I489": "Atrial fibrillation and atrial flutter, unspecified",
+    "M545": "Low back pain", "F329": "Depressive episode, unspecified", "G439": "Migraine, unspecified",
+    "D649": "Anaemia, unspecified", "E039": "Hypothyroidism, unspecified",
+    "K219": "Gastro-oesophageal reflux disease without oesophagitis", "N189": "Chronic kidney disease, unspecified",
+    "I500": "Congestive heart failure", "J449": "Chronic obstructive pulmonary disease, unspecified",
+    "A099": "Gastroenteritis and colitis of unspecified origin", "L039": "Cellulitis, unspecified",
+    "R509": "Fever, unspecified", "I219": "Acute myocardial infarction, unspecified",
+    "I639": "Cerebral infarction, unspecified", "G409": "Epilepsy, unspecified", "G20": "Parkinson disease",
+    "G309": "Alzheimer disease, unspecified", "F209": "Schizophrenia, unspecified",
+    "F419": "Anxiety disorder, unspecified", "F100": "Mental and behavioural disorders due to use of alcohol, "
+    "acute intoxication", "K802": "Calculus of gallbladder without cholecystitis", "K590": "Constipation",
+    "K297": "Gastritis, unspecified", "K509": "Crohn disease, unspecified", "K519": "Ulcerative colitis, unspecified",
+    "K746": "Other and unspecified cirrhosis of liver", "N200": "Calculus of kidney", "N40": "Hyperplasia of prostate",
+    "N959": "Menopausal and perimenopausal disorder, unspecified", "O800": "Spontaneous vertex delivery",
+    "M179": "Gonarthrosis, unspecified", "M069": "Rheumatoid arthritis, unspecified", "M109": "Gout, unspecified",
+    "M810": "Postmenopausal osteoporosis", "L409": "Psoriasis, unspecified", "L209": "Atopic dermatitis, unspecified",
+    "H269": "Cataract, unspecified", "H409": "Glaucoma, unspecified", "H669": "Otitis media, unspecified",
+    "J029": "Acute pharyngitis, unspecified", "J019": "Acute sinusitis, unspecified", "J101": "Influenza with other "
+    "respiratory manifestations, seasonal influenza virus identified", "B349": "Viral infection, unspecified",
+    "A419": "Sepsis, unspecified", "C509": "Malignant neoplasm of breast, unspecified",
+    "C61": "Malignant neoplasm of prostate", "C349": "Malignant neoplasm of bronchus or lung, unspecified",
+    "C189": "Malignant neoplasm of colon, unspecified", "E669": "Obesity, unspecified",
+    "E785": "Hyperlipidaemia, unspecified", "E559": "Vitamin D deficiency, unspecified",
+    "I802": "Phlebitis and thrombophlebitis of other deep vessels of lower extremities",
 }
-CASES = [  # (state, the obvious code)
+CASES = [  # (statement, the obvious code)
     ("Patient with poorly controlled type 2 diabetes.", "E119"),
     ("History of high blood pressure, on amlodipine.", "I10"),
     ("Known asthmatic, uses salbutamol inhaler.", "J459"),
@@ -49,73 +60,58 @@ CASES = [  # (state, the obvious code)
     ("Hip fracture after a fall: fractured neck of femur.", "S7200"),
 ]
 QUESTION = "Which ICD-10-CA code best matches the diagnosis described above?"
+LENGTHS = (10, 20, 26, 27, 30, 45, 60, 120, 255)
 
 
-def filler(n, rng):
-    """n made-up extra options (code-like keys, plain descriptions) to make long lists."""
-    return {f"Z{900 + i:03d}{i % 10}": f"Unrelated condition number {i} ({rng.choice(['left', 'right', 'bilateral'])})"
-            for i in range(n)}
-
-
-def build(state, gold, n_options, position, rng):
+def question_for(gold, n, where, rng):
     others = [c for c in POOL if c != gold]
     rng.shuffle(others)
-    keys = others[: max(0, n_options - 1)]
-    extra = filler(max(0, n_options - 1 - len(keys)), rng)
-    items = [(k, POOL[k]) for k in keys] + list(extra.items())
-    items.insert(min(position, len(items)), (gold, POOL[gold]))
-    return {"type": "choice", "instructions": QUESTION, "criteria": dict(items[:n_options])}
+    items = [(c, POOL[c]) for c in others[: n - 1]]
+    items += [(f"Z{990 + i // 100}{i % 100:02d}", f"Other condition, number {i + 1}") for i in range(n - 1 - len(items))]
+    pos = {"first": 0, "middle": (n - 1) // 2, "last": n - 1}[where]
+    items.insert(pos, (gold, POOL[gold]))
+    return {"type": "choice", "instructions": QUESTION, "criteria": dict(items)}, pos
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--weights", required=True, help="the Osler checkpoint folder (models/osler-9b)")
-    ap.add_argument("--max-length", type=int, default=16000)
+    ap.add_argument("--model", required=True, choices=("OSLER", "DREX"))
+    ap.add_argument("--project-dir", required=True, help="the models folder (MODELS in realdata.conf)")
+    ap.add_argument("--no-fla", action="store_true", help="run the Gated DeltaNet layers without flash-linear-attention")
+    ap.add_argument("--gpu", default="0")
     args = ap.parse_args()
-    import torch
-    from torch.nn.attention import SDPBackend, sdpa_kernel
+    if args.no_fla:   # before anything imports transformers: find_spec('fla') -> None, import fla -> ImportError
+        sys.modules["fla"] = None
+    import importlib
+    import lh_core
+    adapter_mod = importlib.import_module(lh_core.MODELS_INFO[args.model]["file"][:-3])
+    spec = {"config": {"max_tokens": 16000, "seed": 0}, "device": f"cuda:{args.gpu}",
+            "project_dir": str(Path(args.project_dir).expanduser())}
+    adapter = adapter_mod.Adapter(spec)
+    adapter.check_environment()
+    adapter.load()   # Osler: includes the 3-option self-check
+    if args.model == "OSLER":
+        print(f"kernels: {adapter.model.kernels}")
 
-    weights = Path(args.weights).expanduser()
-    sys.dont_write_bytecode = True
-    sys.path.insert(0, str(weights))
-    d3 = importlib.import_module("d3_runtime")
-    model = d3.D3.from_pretrained(str(weights), device="cuda:0", batch_size=1, verify="fast",
-                                  local_files_only=True, max_length=args.max_length)
-    print(f"GPU {torch.cuda.get_device_name(0)} | torch {torch.__version__} | cudnn {torch.backends.cudnn.version()} | "
-          f"kernels {getattr(model, 'kernels', {})} | attention mode {model.attention_mode}")
-
-    rng = random.Random(0)
-    plan = []   # (label, state, question, gold)
-    for i, (state, gold) in enumerate(CASES):
-        for n, pos in ((3, i % 3), (20, (5 * i) % 20), (120, (37 * i) % 120)):
-            plan.append((f"case{i + 1} n={n:<3} gold at {pos + 1:<3}", state, build(state, gold, n, pos, rng), gold))
-
-    settings = {
-        "default": None,
-        "no_cudnn": [SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH],
-        "math": [SDPBackend.MATH],
-    }
-    right = {s: 0 for s in settings}
-    for label, state, question, gold in plan:
-        cells = []
-        for s, backends in settings.items():
-            with (sdpa_kernel(backends) if backends else torch.no_grad()):
-                p = model.system_one(state=state, questions={"q": question})["answers"]["q"]["probabilities"]
-            top = max(p, key=p.get)
-            right[s] += top == gold
-            cells.append(f"{s}: p(gold) {p[gold]:.3f} top {'OK ' if top == gold else top:<6}")
-        print(f"{label} | " + " | ".join(cells), flush=True)
-
-    n = len(plan)
-    print("\nright answers: " + ", ".join(f"{s} {right[s]}/{n}" for s in settings))
-    good = {s for s in settings if right[s] >= 0.9 * n}
-    if good == set(settings):
-        print("VERDICT: Osler answers the obvious cases under every setting: the model and env work; look at the inputs.")
-    elif not good:
-        print("VERDICT: Osler fails even with the reference attention (math): the weights, kernels (flash-linear-attention)"
-              " or the runtime do not work in this env.")
-    else:
-        print(f"VERDICT: Osler works only with {sorted(good)}: an attention backend breaks it; the run must force a good one.")
+    rng, rows = random.Random(0), []
+    for n in LENGTHS:
+        for state, gold in CASES:
+            for where in ("first", "middle", "last"):
+                question, pos = question_for(gold, n, where, rng)
+                record = {"state": state, "questions": {lh_core.QUESTION_ID: question}}
+                p = adapter.predict(record)
+                keys = list(question["criteria"])
+                top = max(p, key=p.get)
+                rows.append({"n": n, "where": where, "right": top == gold, "p": p[gold],
+                             "wrong_pos": None if top == gold else keys.index(top) + 1})
+        cell = [r for r in rows if r["n"] == n]
+        by = {w: sum(r["right"] for r in cell if r["where"] == w) for w in ("first", "middle", "last")}
+        wrong = sorted(r["wrong_pos"] for r in cell if r["wrong_pos"])
+        print(f"{args.model}{' no-fla' if args.no_fla else ''} | {n:>3} options | right: first {by['first']}/6, "
+              f"middle {by['middle']}/6, last {by['last']}/6 | mean p(right) {statistics.mean(r['p'] for r in cell):.3f}"
+              f" | wrong picks at positions {wrong if wrong else '-'}", flush=True)
+    total = sum(r["right"] for r in rows)
+    print(f"\n{args.model}{' no-fla' if args.no_fla else ''}: {total}/{len(rows)} right overall")
 
 
 if __name__ == "__main__":
