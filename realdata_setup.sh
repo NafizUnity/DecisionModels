@@ -241,7 +241,7 @@ if [ "$NEED_MINIFORGE" = 1 ] || [ ${#TODO[@]} -gt 0 ]; then
                       echo "      pypi.org                            PyTorch, transformers 5.17.0 and pinned packages"
                       echo "      github.com                          drex-decision-models runtime (pinned commit)" ;;
             OSLER)    echo "    for OSLER (env realdata-osler, a copy of realdata-drex; needs DREX set up first):"
-                      echo "      pypi.org                            flash-linear-attention 0.5.2 (Osler's pin)" ;;
+                      echo "      pypi.org                            flash-linear-attention 0.6.0 (only if the copy lacks it)" ;;
             BIODECISION|MEDDECIDER27|MEDDECIDER31)
                       [ "$med_listed" = 1 ] && continue; med_listed=1
                       meds=""; for x in "${TODO[@]}"; do [[ "$x" =~ ^(BIODECISION|MEDDECIDER27|MEDDECIDER31)$ ]] && meds+="$x "; done

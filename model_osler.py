@@ -1,5 +1,6 @@
 """Osler-9B worker (abhinand/Osler-9B, a d3 code-readout decision model on Qwen3.5-9B). Runs in the `realdata-osler`
-conda env (a copy of realdata-drex with flash-linear-attention 0.5.2, the version the model's requirements.txt pins).
+conda env (an unchanged copy of realdata-drex: flash-linear-attention 0.6.0; the model's requirements.txt pins 0.5.2,
+whose kernels do not load on that env's triton 3.9).
 
 Same request format as Drex: the record's state and its one choice question (instructions, criteria {code: description})
 go to the model's own runtime unchanged. The runtime shows each option as "<answer letter>: <code>: <description>",
@@ -44,8 +45,8 @@ class Adapter:
             fla = metadata.version("flash-linear-attention")
         except metadata.PackageNotFoundError as exc:
             raise EnvironmentMismatch("flash-linear-attention is not installed; rerun setup") from exc
-        if fla != "0.5.2":
-            raise EnvironmentMismatch(f"Osler pins flash-linear-attention 0.5.2, found {fla}")
+        if fla != "0.6.0":
+            raise EnvironmentMismatch(f"realdata-osler uses Drex's flash-linear-attention 0.6.0, found {fla}")
         if not torch.cuda.is_available():
             raise EnvironmentMismatch("CUDA is not available")
         missing = [f for f in RUNTIME_FILES if not (self.weights / f).is_file()]

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Osler-9B (abhinand/Osler-9B) environment: a copy of the Drex env (realdata-drex) with flash-linear-attention 0.5.2, the
-# version Osler's requirements.txt pins; transformers 5.17.0 and torch are the Drex env's. realdata-drex itself is not
+# Osler-9B (abhinand/Osler-9B) environment: an unchanged copy of the Drex env (realdata-drex): torch 2.15, transformers
+# 5.17.0 (Osler's pin), flash-linear-attention 0.6.0. Osler's requirements.txt pins flash-linear-attention 0.5.2
+# (validated on ROCm with torch 2.13), but 0.5.2's kernels do not load on this env's triton 3.9 (triton.autotune:
+# "key contains names that are not kernel arguments: BT"), so Osler runs on Drex's 0.6.0. realdata-drex itself is not
 # changed. Needs DREX set up first (bash realdata_setup.sh with DREX in RUN_MODELS).
 set -Eeuo pipefail
 export PYTHONNOUSERSITE=1
@@ -40,8 +42,8 @@ set -u
 [ "$(basename "$CONDA_PREFIX")" = "$ENV_NAME" ] || die "activated $CONDA_PREFIX, not $ENV_NAME"
 echo "python: $(command -v python)"
 
-step "flash-linear-attention 0.5.2 (Osler's requirements.txt pin) in $ENV_NAME only"
-python -m pip install -c "$TESTED" "flash-linear-attention==0.5.2" "fla-core==0.5.2"
+step "flash-linear-attention 0.6.0, as in $SOURCE_ENV (no change on a fresh copy; undoes an earlier 0.5.2 install)"
+python -m pip install -c "$TESTED" "flash-linear-attention==0.6.0" "fla-core==0.6.0"
 
 get_checkpoint abhinand/Osler-9B osler-9b   # about 17 GB
 
@@ -51,7 +53,7 @@ import os, sys
 from importlib import metadata
 import torch, transformers
 assert transformers.__version__ == "5.17.0", transformers.__version__
-assert metadata.version("flash-linear-attention") == "0.5.2", metadata.version("flash-linear-attention")
+assert metadata.version("flash-linear-attention") == "0.6.0", metadata.version("flash-linear-attention")
 assert torch.cuda.is_available(), "driver too old for this PyTorch build or GPU not visible"
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ["OSLER_DIR"])

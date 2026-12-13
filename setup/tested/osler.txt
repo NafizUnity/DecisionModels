@@ -1,6 +1,8 @@
-# Osler-9B env (realdata-osler): NOT YET a record of a working env. It is setup/tested/drex.txt with flash-linear-attention
-# and fla-core at 0.5.2 (Osler's requirements.txt pin). Replace it with setup_logs/freeze_osler.txt (written by
-# main.py setup-envs) once a GPU smoke run on that env has passed. Used by setup_osler.sh as pip -c.
+# Osler-9B env (realdata-osler): NOT YET a record of a working env. It is setup/tested/drex.txt unchanged (the env is a
+# copy of realdata-drex, flash-linear-attention 0.6.0 included: Osler's requirements.txt pins 0.5.2, validated on ROCm
+# with torch 2.13, but 0.5.2's kernels do not load on the Drex env's triton 3.9). Replace it with
+# setup_logs/freeze_osler.txt (written by main.py setup-envs) once a GPU smoke run on that env has passed. Used by
+# setup_osler.sh as pip -c.
 accelerate==1.15.0
 annotated-doc==0.0.5
 annotated-types==0.8.0
@@ -24,8 +26,8 @@ einops==0.8.2
 email-validator==2.3.0
 executing==2.3.0
 filelock==4.2.9
-fla-core==0.5.2
-flash-linear-attention==0.5.2
+fla-core==0.6.0
+flash-linear-attention==0.6.0
 fonttools==4.68.0
 fsspec==2026.9.0
 h11==0.16.0
