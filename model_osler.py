@@ -4,7 +4,7 @@ whose kernels do not load on that env's triton 3.9).
 
 Same request format as Drex: the record's state and its one choice question (instructions, criteria {code: description})
 go to the model's own runtime unchanged. The runtime shows each option as "<answer letter>: <code>: <description>",
-scores the answer letters at the last prompt position (a 255-way readout; we give it at most 60 options, see lh_core) and returns a probability
+scores the answer letters at the last prompt position (a 255-way readout; we give it at most 30 options, see lh_core) and returns a probability
 per option keyed by our codes, after its own calibration temperature (which never changes the top option).
 
 Loaded through the checkpoint's d3_runtime.D3 (not AutoModel): AutoModel's loader drops max_length, and the runtime has
