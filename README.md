@@ -314,8 +314,8 @@ short question). Drex: `stage2_rankings.py --dm-run <±500 run>`, then `realdata
 --orders original --prompt stage2 --note-window 500|--note-full [--note-cap C] [--standards FILE]`. LLMs:
 `picker_run.sh --dm-run <±500 run> --prompt stage2 --note window --note-window 500|--note full [--note-cap C]
 [--standards FILE]`. Before any GPU run: `stage2_check.py --drex-run <Drex build> --picker-dir <picker build>` (same
-entity, note, codes, descriptions, standards and question for every entity; PASS/FAIL), `drex_tokens.py` (Drex token
-lengths, to choose --note-cap), `rules_eval.py parity` (a run with --standards against its twin without).
+entity, note, codes, descriptions, standards and question for every entity; PASS/FAIL), `drex_tokens.py` (Drex or Osler
+token lengths as the model renders the request, to choose --note-cap), `rules_eval.py parity` (a run with --standards against its twin without).
 
     python3 dm_compare.py --base $RUN1 --other $RUN1:MEDDECIDER31 --other $RESULTS_DIR/hB_sib2:DREX
 

@@ -1,5 +1,6 @@
-# Osler-9B env (realdata-osler): the Drex env's pins (setup/tested/drex.txt) with flash-linear-attention and fla-core
-# at 0.5.2, the version Osler-9B's requirements.txt pins (transformers 5.17.0 is the same). Used by setup_osler.sh as pip -c.
+# Osler-9B env (realdata-osler): NOT YET a record of a working env. It is setup/tested/drex.txt with flash-linear-attention
+# and fla-core at 0.5.2 (Osler's requirements.txt pin). Replace it with setup_logs/freeze_osler.txt (written by
+# main.py setup-envs) once a GPU smoke run on that env has passed. Used by setup_osler.sh as pip -c.
 accelerate==1.15.0
 annotated-doc==0.0.5
 annotated-types==0.8.0

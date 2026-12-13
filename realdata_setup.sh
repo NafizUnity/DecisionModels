@@ -276,6 +276,10 @@ elif [ "$NEED_MINIFORGE" = 1 ] || [ ${#TODO[@]} -gt 0 ]; then
     fi
     net_checks || { not_ready "network check failed (see above)"; finish; }
 
+    # OSLER's env is a copy of DREX's: when both are missing, set up DREX first
+    if [[ " ${TODO[*]} " == *" OSLER "* && " ${TODO[*]} " == *" DREX "* ]]; then
+        ordered=(DREX); for m in "${TODO[@]}"; do [ "$m" = DREX ] || ordered+=("$m"); done; TODO=("${ordered[@]}")
+    fi
     say "Installing models: ${TODO[*]}"
     cache_arg=(); [ -n "$HF_CACHE" ] && cache_arg=(--hf-cache "$HF_CACHE")
     # one model at a time, so a model that cannot be set up (e.g. a base model missing from HF_CACHE) does not stop the rest

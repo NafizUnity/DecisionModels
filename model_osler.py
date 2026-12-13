@@ -91,11 +91,14 @@ class Adapter:
         first, second = self._answer(state, question), self._answer(state, question)
         if list(first) != list(question["criteria"]) or abs(sum(first.values()) - 1) > 1e-4:
             raise EnvironmentMismatch(f"self-check: unexpected answer keys or sum {list(first)}")
+        diff = max(abs(first[k] - second[k]) for k in first)
+        if diff > 1e-4:
+            raise EnvironmentMismatch(f"self-check: the same request gave different probabilities (max diff {diff:.1e})")
         text = self.model.text(state, question)
         for i, (code, desc) in enumerate(question["criteria"].items()):
             if f"{self.model.codes[i]}: {code}: {desc}" not in text:
                 raise EnvironmentMismatch(f"self-check: option {code} is not rendered as '<letter>: <code>: <description>'")
-        return max(abs(first[k] - second[k]) for k in first)
+        return diff
 
     def predict(self, record):
         question = record["questions"][lh_core.QUESTION_ID]

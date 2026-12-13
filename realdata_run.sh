@@ -227,11 +227,11 @@ if [ "${REALDATA_STAGE:-1}" = 1 ]; then
         [ -f "$RUN/requests.jsonl" ] || stop "--prebuilt: $RUN has no requests.jsonl (make it with hier_build.py --out $RUN)"
         "$PY" -c "import json,sys; m=json.load(open(sys.argv[1])); sys.exit(0 if m.get('made_by')=='hier_build.py' else 1)" \
             "$RUN/build_meta.json" 2>/dev/null || stop "--prebuilt: $RUN/build_meta.json is not from hier_build.py"
-        # a step can hold single-option requests; only Drex is known to take one option (MedDecider needs 2 or more)
+        # a step can hold single-option requests; only Drex and Osler are known to take one option (MedDecider needs 2 or more)
         single="$("$PY" -c "import json,sys; print(sum(json.loads(l)['n_options'] < 2 for l in open(sys.argv[1])))" "$RUN/requests.jsonl")"
         if [ "$single" -gt 0 ]; then
             for m in $RUN_MODELS; do
-                [ "$m" = DREX ] || stop "--prebuilt: $single requests in $RUN have a single option, which $m may not take; use --models DREX"
+                [[ "$m" =~ ^(DREX|OSLER)$ ]] || stop "--prebuilt: $single requests in $RUN have a single option, which $m may not take; use --models DREX or OSLER"
             done
         fi
         say "Build: using the prebuilt requests in $RUN (hier_build.py)"
