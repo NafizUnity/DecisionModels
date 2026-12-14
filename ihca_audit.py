@@ -24,7 +24,6 @@ import argparse
 import collections
 import hashlib
 import json
-import math
 import re
 import statistics
 import sys
