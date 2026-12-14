@@ -51,7 +51,8 @@ BOOT, SEED = 5000, 20261213
 EXPECTED = {"mentions": 1095, "notes": 79, "top1": 680, "in_top": {3: 909, 5: 977, 10: 1022, 20: 1044},
             "changed": 686, "nonote_top1": 658}
 RAW_SOURCES = {"csv_rank": "csv_dense", "fsn_rank": "snomed_fsn", "syn_rank": "snomed_syn"}
-COLUMNS = ("case_id", "note_id", "group_id", "batch_id", "gold", "gold_unspecified", "changed", "no_note_pick",
+COLUMNS = ("case_id", "note_id", "group_id", "batch_id", "entity_repeat", "entity_repeat_note", "gold",
+           "gold_unspecified", "changed", "no_note_pick",
            "gold_rank", "gold_rank_nonote", "drex_p1", "drex_rank", "code", "p500", "p0", "rrf_rank", "csv_rank",
            "fsn_rank", "syn_rank", "unspecified")
 
@@ -115,6 +116,10 @@ def cmd_export(args):
                 batch[str(rec["note_id"])] = str(rec.get("batch_id", ""))
 
     ents = sorted(W["by_entity"])
+    squash = lambda t: " ".join((t or "").lower().split())    # noqa: E731
+    text_n = collections.Counter(squash(data[e]["entity_text"]) for e in ents if e in data)
+    text_note_n = collections.Counter((str(W["by_entity"][e][0].get("note_id")), squash(data[e]["entity_text"]))
+                                      for e in ents if e in data)
     if set(ents) != set(N["by_entity"]):
         stop("the two runs hold different entities")
     rows, per_note, counts = [], collections.Counter(), collections.Counter()
@@ -150,6 +155,8 @@ def cmd_export(args):
             if dotless(c) not in unspec:
                 stop("a candidate code is missing from the index")
             rows.append({"case_id": e, "note_id": note, "group_id": note, "batch_id": batch.get(note, ""),
+                         "entity_repeat": text_n[squash(d["entity_text"])],
+                         "entity_repeat_note": text_note_n[(note, squash(d["entity_text"]))],
                          "gold": gold, "gold_unspecified": int(unspec.get(dotless(gold), False)), "changed": changed,
                          "no_note_pick": order_n[0], "gold_rank": g_rank, "gold_rank_nonote": g_rank_n,
                          "drex_p1": repr(pw["probabilities"][order_w[0]]), "drex_rank": r, "code": c,
@@ -198,7 +205,7 @@ def cmd_export(args):
 # ----------------------------------------------------------------------------------------------------------------------
 # fit
 # ----------------------------------------------------------------------------------------------------------------------
-def fit_logit(np, X, off, y, lam, floor=SLOPE_FLOOR, tol=1e-9, max_iter=200):
+def fit_logit(np, X, off, y, lam, floor=SLOPE_FLOOR, tol=1e-7, max_iter=200):
     """Conditional logit: argmin_w mean_i -log softmax(off_i + X_i w)[y_i] + lam/2 |w|^2, w[0] >= floor. Projected
     Newton with backtracking (convex, a handful of parameters). X [n, K, d] holds only mentions with y >= 0."""
     n, k, d = X.shape
@@ -255,17 +262,18 @@ def standardize(np, X, rows_mask):
     return mu, sd
 
 
-def run_model(np, X, off, y, case_group, folds, d, standardized):
-    """Nested grouped CV for one model (first d features) at one K. Returns OOF picks [n], OOF scores [n, K], folds."""
+def run_model(np, X, off, y, case_group, folds, d, standardized, changed):
+    """Nested grouped CV for one model (first d features) at one K. Returns OOF picks [n], OOF scores [n, K], the outer
+    fold of every mention, and one record per outer fold."""
     n, k = off.shape
-    pick, scores, fold_of, info = np.zeros(n, int), off.copy(), np.zeros(n, int), []
-    if d == 0:
-        return pick, scores, fold_of, info
-    Xd = X[:, :, :d]
+    pick, scores, info = np.zeros(n, int), off.copy(), []
     outer = np.array([folds["outer"][g] for g in case_group])
+    if d == 0:
+        return pick, scores, outer, info
+    Xd = X[:, :, :d]
 
     def fit_on(train_mask, lam):
-        sel = train_mask & (y >= 0)
+        sel = train_mask & (y >= 0)          # eligible training mentions; standardization uses their candidate rows only
         if not sel.any():
             stop("no training mention has its reference in the top K")
         mu, sd = standardize(np, Xd, sel) if standardized else (np.zeros(d), np.ones(d))
@@ -275,40 +283,76 @@ def run_model(np, X, off, y, case_group, folds, d, standardized):
     def score(w, mu, sd, mask):
         return off[mask] + ((Xd[mask] - mu) / sd) @ w
 
+    def logloss(sc, yy):
+        ok = yy >= 0
+        if not ok.any():
+            return float("nan")
+        sc, yy = sc[ok], yy[ok]
+        m = sc.max(axis=1, keepdims=True)
+        lse = m[:, 0] + np.log(np.exp(sc - m).sum(axis=1))
+        return float((lse - sc[np.arange(len(yy)), yy]).mean())
+
     for f in range(N_OUTER):
         te, tr = outer == f, outer != f
         inner = np.array([folds["inner"][str(f)].get(g, -1) for g in case_group])
-        wins = []
+        wins, losses, not_conv = [], [], 0
         for lam in PENALTIES:
-            right = 0
+            right, ll, m_ll = 0, 0.0, 0
             for j in range(N_INNER):
-                w, mu, sd, _ = fit_on(tr & (inner != j), lam)
+                w, mu, sd, inf = fit_on(tr & (inner != j), lam)
+                not_conv += not inf["converged"]
                 val = tr & (inner == j)
-                right += int((score(w, mu, sd, val).argmax(axis=1) == y[val]).sum())
+                sc = score(w, mu, sd, val)
+                right += int((sc.argmax(axis=1) == y[val]).sum())       # pooled over the inner validation folds
+                e = int((y[val] >= 0).sum())
+                if e:
+                    ll += logloss(sc, y[val]) * e
+                    m_ll += e
             wins.append(right)
-        lam = PENALTIES[int(np.argmax(wins))]
+            losses.append(ll / m_ll if m_ll else float("nan"))
+        lam = PENALTIES[int(np.argmax(wins))]          # accuracy only; ties to the larger penalty (listed first)
         w, mu, sd, inf = fit_on(tr, lam)
         s = score(w, mu, sd, te)
-        scores[te], pick[te], fold_of[te] = s, s.argmax(axis=1), f
-        raw = w / sd                       # coefficients on the unstandardized features (column 0 unchanged)
-        info.append({"fold": f, "penalty": lam, "inner_correct": dict(zip(map(str, PENALTIES), wins)),
-                     "train_mentions": int(tr.sum()), "train_eligible": int((tr & (y >= 0)).sum()),
-                     "test_mentions": int(te.sum()), "w_std": w.tolist(), "w_raw": raw.tolist(),
-                     "mean": mu.tolist(), "sd": sd.tolist(), **inf})
-    return pick, scores, fold_of, info
+        scores[te], pick[te] = s, s.argmax(axis=1)
+        tr_pick = score(w, mu, sd, tr).argmax(axis=1)
+        raw = w / sd                       # coefficients on the unstandardized features (column 0 is never scaled)
+        rec = {"fold": f, "penalty": lam, "inner_correct": dict(zip(map(str, PENALTIES), wins)),
+               "inner_logloss": dict(zip(map(str, PENALTIES), losses)), "inner_fits_not_converged": not_conv,
+               "train_mentions": int(tr.sum()), "train_eligible": int((tr & (y >= 0)).sum()),
+               "train_correct": int((tr_pick == y[tr]).sum()), "train_drex_correct": int((y[tr] == 0).sum()),
+               "test_mentions": int(te.sum()), "test_correct": int((pick[te] == y[te]).sum()),
+               "test_drex_correct": int((y[te] == 0).sum()),
+               "w_std": w.tolist(), "w_raw": raw.tolist(), "mean": mu.tolist(), "sd": sd.tolist(), **inf}
+        if d >= 6:
+            rec["effective"] = effective(np, raw.tolist(), d, Xd, changed, tr)
+        info.append(rec)
+    return pick, scores, outer, info
 
 
-def effective(raw, d):
-    """Slopes on log p500 and log p0 implied by the raw coefficients (unclipped shift), by unspecified/expanded."""
-    if d < 6:
-        return {"log_p500": 1 + raw[0]}
-    out = {}
+def effective(np, c, d, Xd, changed, rows):
+    """The score's dependence on log p500 and log p0 implied by raw coefficients c (scaling undone; the centring cancels
+    within a mention). With s = clip(log p0 - log p500, -6, 6): while the shift is not clipped, log p500 enters with
+    slope 1 + c0 - b and log p0 with slope b, b = c_shift + c_unspec_x_shift * u + c_expanded_x_shift * e; where the
+    shift is clipped, log p500 enters with 1 + c0 and log p0 not at all. For each (candidate unspecified u, mention
+    expanded e) combination: its number of training candidate rows, the share clipped, the slopes, and whether the
+    log p500 slope is negative."""
+    shift = Xd[:, :, 5]
+    un = Xd[:, :, 6] if d >= 9 else None
+    out = []
     for u in (0, 1):
-        for ch in (0, 1):
-            b = raw[5] + (raw[7] * u + raw[8] * ch if d >= 9 else 0.0)
-            out[f"unspecified={u},expanded={ch}"] = {"log_p500": 1 + raw[0] - b, "log_p0": b}
-            if d < 9:
-                return {"any": out[f"unspecified={u},expanded={ch}"]}
+        for e in (0, 1):
+            if d < 9 and (u, e) != (0, 0):
+                continue
+            mask = np.ones(shift.shape, bool) & rows[:, None]
+            if d >= 9:
+                mask &= (un == u) & (changed[:, None] == e)
+            nrows = int(mask.sum())
+            b = c[5] + (c[7] * u + c[8] * e if d >= 9 else 0.0)
+            out.append({"unspecified": u if d >= 9 else "any", "expanded": e if d >= 9 else "any", "train_rows": nrows,
+                        "share_clipped": float((np.abs(shift[mask]) >= 6).mean()) if nrows else None,
+                        "slope_log_p500_unclipped": 1 + c[0] - b, "slope_log_p0_unclipped": b,
+                        "slope_log_p500_clipped": 1 + c[0],
+                        "negative_log_p500": bool(nrows and (1 + c[0] - b < 0 or 1 + c[0] < 0))})
     return out
 
 
@@ -333,6 +377,8 @@ def cmd_fit(args):
     gold = np.array([r["gold"] for r in first])
     group = [r["group_id"] for r in first]
     batch = np.array([r["batch_id"] for r in first])
+    repeat = np.array([int(r["entity_repeat"]) for r in first])
+    repeat_note = np.array([int(r["entity_repeat_note"]) for r in first])
     changed = np.array([int(r["changed"]) for r in first])
     g_unspec = np.array([int(r["gold_unspecified"]) for r in first])
     g_rank = np.array([int(r["gold_rank"]) for r in first])            # 0 = not among the 255 options
@@ -356,7 +402,6 @@ def cmd_fit(args):
     sizes = np.bincount(gid)
     rng = np.random.default_rng(SEED)
     boot = rng.multinomial(len(groups_u), np.ones(len(groups_u)) / len(groups_u), size=BOOT)
-    outer_of = np.array([folds["outer"][g] for g in group])
 
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     out = exp / f"fit_{stamp}"
@@ -370,7 +415,7 @@ def cmd_fit(args):
     kfh = open(out / "coefficients.csv", "w", newline="", encoding="utf8")
     mw, cw, kw = csv.writer(mfh), csv.writer(cfh), csv.writer(kfh)
     mw.writerow(["model", "K", "case_id", "note_id", "batch_id", "fold", "gold", "drex_pick", "new_pick", "gold_rank_before",
-                 "gold_rank_after", "drex_p1", "changed", "gold_unspecified"])
+                 "gold_rank_after", "drex_p1", "changed", "gold_unspecified", "entity_repeat", "entity_repeat_note"])
     cw.writerow(["model", "K", "case_id", "drex_rank", "code", "score", "new_rank"])
     kw.writerow(["model", "K", "fold", "penalty", "feature", "w_std", "w_raw", "iterations", "converged", "at_floor"])
     for K in ks:
@@ -384,9 +429,7 @@ def cmd_fit(args):
                      + [shift, un, un * shift, changed[:, None] * shift], axis=2)
         for model, d in MODELS.items():
             t0 = time.time()
-            pick, scores, fold_of, finfo = run_model(np, X, off, y, group, folds, d, not args.no_standardize)
-            if d == 0:
-                fold_of = outer_of
+            pick, scores, fold_of, finfo = run_model(np, X, off, y, group, folds, d, not args.no_standardize, changed)
             new = X_codes[np.arange(n), pick]
             right = new == gold
             # the reference's rank after reranking: its place in the new top K, or its old rank below K, or 0 (absent)
@@ -405,7 +448,15 @@ def cmd_fit(args):
                         "wrong_to_wrong": int((mask & ~base_right & ~right & (new != drex_pick)).sum())}
             res = {"correct": int(right.sum()), "accuracy": float(right.mean()),
                    "delta_pp": float(100 * delta.mean()), "bar": bar, "meets_bar": bool(right.sum() >= bar),
-                   **{f"hit@{k}": int(((new_rank >= 1) & (new_rank <= k)).sum()) for k in (1, 3, 5, 10, 20)},
+                   **{f"hit@{k}": int(((new_rank >= 1) & (new_rank <= k)).sum()) for k in (1, 2, 3, 5, 10, 20)},
+                   "rank2_errors_corrected": int(((g_rank == 2) & right).sum()),
+                   "rank2_errors": int((g_rank == 2).sum()),
+                   "correct_rank1_displaced": int((base_right & ~right).sum()),
+                   "net_by_reference_rank": {lab: int(delta[(g_rank >= lo) & (g_rank <= hi)].sum()) if lo else
+                                             int(delta[g_rank == 0].sum())
+                                             for lab, lo, hi in (("1", 1, 1), ("2", 2, 2), ("3", 3, 3), ("4", 4, 4),
+                                                                 ("5", 5, 5), ("6-10", 6, 10), ("11-20", 11, 20),
+                                                                 ("21-255", 21, 255), ("not in list", 0, 0))},
                    "mrr": float(np.where(new_rank > 0, 1 / np.maximum(new_rank, 1), 0).mean()),
                    "category@1": int(cat(new, gold).sum()), "chapter@1": int(chap(new, gold).sum()),
                    "transitions": trans(np.ones(n, bool)),
@@ -422,6 +473,8 @@ def cmd_fit(args):
                    "by_expansion": {"expanded": trans(changed == 1), "unchanged": trans(changed == 0)},
                    "by_drex_confidence": {f"[{lo},{min(hi, 1)})": trans((p1 >= lo) & (p1 < hi)) for lo, hi in BANDS},
                    "by_batch": {(str(b) or "(none)"): trans(batch == b) for b in sorted(set(batch))},
+                   "by_entity_occurrence": {"unique in dataset": trans(repeat == 1), "repeated in dataset": trans(repeat > 1),
+                                            "repeated within its note": trans(repeat_note > 1)},
                    "by_fold": {str(f): trans(fold_of == f) for f in range(N_OUTER)},
                    "folds": finfo, "seconds": round(time.time() - t0, 1)}
             if finfo:
@@ -432,9 +485,20 @@ def cmd_fit(args):
                     "std_min": float(W_[:, j].min()), "std_max": float(W_[:, j].max()),
                     "same_sign_folds": int(max((W_[:, j] > 0).sum(), (W_[:, j] < 0).sum())),
                     "raw_mean": float(R_[:, j].mean())} for j in range(d)}
-                res["effective_slopes_mean_raw"] = effective(R_.mean(axis=0).tolist(), d)
-                res["optimizer"] = {"all_converged": all(f["converged"] for f in finfo),
+                res["penalties_by_fold"] = [f["penalty"] for f in finfo]
+                res["train_vs_oof"] = [{"fold": f["fold"], "train_acc": f["train_correct"] / f["train_mentions"],
+                                        "train_drex_acc": f["train_drex_correct"] / f["train_mentions"],
+                                        "oof_acc": f["test_correct"] / f["test_mentions"],
+                                        "oof_drex_acc": f["test_drex_correct"] / f["test_mentions"]} for f in finfo]
+                res["negative_log_p500_folds"] = [f["fold"] for f in finfo if any(x["negative_log_p500"]
+                                                                                   for x in f.get("effective", []))]
+                res["optimizer"] = {"final_fits_converged": sum(f["converged"] for f in finfo),
+                                    "final_fits": len(finfo),
+                                    "inner_fits_not_converged": sum(f["inner_fits_not_converged"] for f in finfo),
                                     "max_grad_norm": max(f.get("grad_norm", 0) for f in finfo)}
+                if res["optimizer"]["final_fits_converged"] < len(finfo) or res["optimizer"]["inner_fits_not_converged"]:
+                    print(f"WARNING: {model} K {K}: {len(finfo) - res['optimizer']['final_fits_converged']} final and "
+                          f"{res['optimizer']['inner_fits_not_converged']} inner fits did not converge (see summary.json)")
                 for f in finfo:
                     for j in range(d):
                         kw.writerow([model, K, f["fold"], f["penalty"], FEATURES[j], repr(f["w_std"][j]),
@@ -442,7 +506,8 @@ def cmd_fit(args):
             summary["results"][f"{model}_K{K}"] = res
             for i in range(n):
                 mw.writerow([model, K, ids[i], group[i], batch[i], int(fold_of[i]), gold[i], drex_pick[i], new[i],
-                             int(g_rank[i]), int(new_rank[i]), repr(float(p1[i])), int(changed[i]), int(g_unspec[i])])
+                             int(g_rank[i]), int(new_rank[i]), repr(float(p1[i])), int(changed[i]), int(g_unspec[i]),
+                             int(repeat[i]), int(repeat_note[i])])
                 rk = {int(t): r + 1 for r, t in enumerate(order[i])}
                 for j in range(K):
                     cw.writerow([model, K, ids[i], j + 1, X_codes[i, j], repr(float(scores[i, j])), rk[j]])
@@ -504,7 +569,11 @@ def report(s, ks):
          f"`{Path(s['export']['nonote_run']).name}`, source {s['export']['source']}, original order, Drex. All "
          f"{s['export']['baseline']['mentions']} mentions in every denominator; out-of-fold picks; 5 outer folds by note "
          f"(identical for every model and K), lambda by inner 4-fold accuracy; features standardized on training rows: "
-         f"{s['settings']['standardized']}.", ""]
+         f"{s['settings']['standardized']}.",
+         "",
+         "Groups are notes (79). The data have no patient or admission field, and no two notes share an id number or "
+         "copied text, but patient-level independence cannot be verified: if two notes belong to one patient, the "
+         "out-of-fold estimates may be optimistic.", ""]
     p = R.get(f"{PRIMARY[0]}_K{PRIMARY[1]}")
     b = s["export"]["baseline"]
     if p:
@@ -518,16 +587,16 @@ def report(s, ks):
               f"- notes with net gain {p['groups_positive']}, with net loss {p['groups_negative']}; net without the most "
               f"favourable note {p['net_without_best_group']:+d} ({p['delta_pp_without_best_group']:+.2f} points)", ""]
     L += ["## All models and K (K other than 5 and models other than R3 are sensitivity/explanatory)", "",
-          "| model | K | correct | Δ points | fixed | broken | net | w→w | hit@3 | hit@5 | hit@10 | hit@20 | MRR | cat@1 | chap@1 | group CI | net w/o best note |",
-          "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+          "| model | K | correct | Δ points | fixed | broken | net | w→w | hit@2 | hit@3 | hit@5 | hit@10 | hit@20 | MRR | cat@1 | chap@1 | group CI | net w/o best note | λ by fold |",
+          "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for K in ks:
         for m in MODELS:
             r = R[f"{m}_K{K}"]
             t = r["transitions"]
             L.append(f"| {m} | {K} | {r['correct']} | {r['delta_pp']:+.2f} | {t['fixed']} | {t['broken']} | {t['net']:+d} | "
-                     f"{t['wrong_to_wrong']} | {r['hit@3']} | {r['hit@5']} | {r['hit@10']} | {r['hit@20']} | {r['mrr']:.4f} | "
-                     f"{r['category@1']} | {r['chapter@1']} | {r['group_ci_pp'][0]:+.2f} to {r['group_ci_pp'][1]:+.2f} | "
-                     f"{r['net_without_best_group']:+d} |")
+                     f"{t['wrong_to_wrong']} | {r['hit@2']} | {r['hit@3']} | {r['hit@5']} | {r['hit@10']} | {r['hit@20']} | "
+                     f"{r['mrr']:.4f} | {r['category@1']} | {r['chapter@1']} | {r['group_ci_pp'][0]:+.2f} to "
+                     f"{r['group_ci_pp'][1]:+.2f} | {r['net_without_best_group']:+d} | {r.get('penalties_by_fold', '—')} |")
     L += ["", "For a top-K reranker, hit@k for k ≥ K equals Drex's by construction.", ""]
     for K in ks:
         for m in ("R1", "R2", "R3"):
@@ -536,17 +605,34 @@ def report(s, ks):
             L.append(f"- fixes where Drex's wrong pick was in the reference's category {r['fixes_drex_pick_same_category']}, "
                      f"in another category {r['fixes_drex_pick_other_category']}; breaks to a code in the reference's "
                      f"category {r['breaks_new_pick_same_category']}, elsewhere {r['breaks_new_pick_other_category']}")
+            L.append(f"- rank-2 errors corrected {r['rank2_errors_corrected']} of {r['rank2_errors']}; correct rank-1 "
+                     f"predictions displaced {r['correct_rank1_displaced']}")
+            L.append(f"- net by the reference's original Drex rank: {r['net_by_reference_rank']}")
             L.append(f"- net by the Drex rank of the promoted code: {r['net_by_promoted_drex_rank']}")
             for title, key in (("reference", "by_reference"), ("expansion", "by_expansion"),
-                               ("Drex confidence", "by_drex_confidence"), ("batch", "by_batch"), ("outer fold", "by_fold")):
+                               ("Drex confidence", "by_drex_confidence"), ("batch", "by_batch"),
+                               ("entity occurrence", "by_entity_occurrence"), ("outer fold", "by_fold")):
                 L.append(f"- by {title}: " + "; ".join(
                     f"{k} n {v['n']}: {v['drex_correct']} → {v['new_correct']} (+{v['fixed']} −{v['broken']})"
                     for k, v in r[key].items()))
-            L.append("- folds: " + "; ".join(f"fold {f['fold']} λ {f['penalty']} ({'converged' if f['converged'] else 'NOT converged'})"
-                                              for f in r["folds"]))
+            L.append("- folds: " + "; ".join(
+                f"fold {f['fold']} λ {f['penalty']} ({'converged' if f['converged'] else 'NOT converged'}; inner fits not "
+                f"converged {f['inner_fits_not_converged']}; inner correct {f['inner_correct']}; inner log-loss "
+                + json.dumps({k: round(v, 4) for k, v in f['inner_logloss'].items()}) + ")" for f in r["folds"]))
+            L.append("- training vs out-of-fold accuracy (Drex on the same mentions): " + "; ".join(
+                f"fold {t['fold']} train {t['train_acc']:.3f} ({t['train_drex_acc']:.3f}), out-of-fold {t['oof_acc']:.3f} "
+                f"({t['oof_drex_acc']:.3f})" for t in r["train_vs_oof"]))
             L.append("- coefficients (standardized; mean, SD, folds with the majority sign): " + "; ".join(
                 f"{k} {v['std_mean']:+.3f} ± {v['std_sd']:.3f} ({v['same_sign_folds']}/5)" for k, v in r["coefficients"].items()))
-            L.append(f"- effective slopes on log p500 / log p0 (mean raw coefficients): {json.dumps(r['effective_slopes_mean_raw'])}")
+            if m != "R1":
+                L.append(f"- folds where the effective slope on log p500 is negative for some applicable "
+                         f"(unspecified, expanded) combination: {r['negative_log_p500_folds'] or 'none'}")
+                for f in r["folds"]:
+                    L.append(f"  - fold {f['fold']}: " + "; ".join(
+                        f"u={x['unspecified']} e={x['expanded']} rows {x['train_rows']} clipped "
+                        f"{(x['share_clipped'] or 0):.3f}: log p500 {x['slope_log_p500_unclipped']:+.3f} (clipped "
+                        f"{x['slope_log_p500_clipped']:+.3f}), log p0 {x['slope_log_p0_unclipped']:+.3f}"
+                        for x in f["effective"]))
             L.append("")
     L += ["## Diagnostics on Drex's top 5 (no fitting)", "", "```", json.dumps(s["diagnostics_K5"], indent=1), "```", ""]
     return "\n".join(L)
